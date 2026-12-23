@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "jasp-visual-modeling"
+version = "0.1.0"
+description = "Flexplot, Linear Modeling, Mixed Modeling, and Generalized Linear Modeling powered by NEO Python SDK, jasp-graphs, jasp-stats, NumPy, and SciPy."
+requires-python = ">=3.12"
+dependencies = [
+    "altair>=5.4",
+    "jasp-graphs",
+    "jasp-sdk",
+    "jasp-stats",
+    "numpy>=2.0",
+    "polars>=1.15",
+    "pydantic>=2.0",
+    "scipy>=1.14",
+]
+
+[project.entry-points."jasp.modules"]
+jasp_visual_modeling = "jasp_visual_modeling:MODULE"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/jasp_visual_modeling"]

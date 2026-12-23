@@ -1,0 +1,21 @@
+{
+  "manifest_version": 1,
+  "name": "jaspVisualModelingNeo",
+  "title": "Visual Modeling (NEO)",
+  "version": "0.1.0",
+  "runtime": "python",
+  "package": "jasp_visual_modeling",
+  "protocol_version": 1,
+  "ui_api": 1,
+  "author": "JASP Team",
+  "maintainer": "JASP Team <info@jasp-stats.org>",
+  "website": "jasp-stats.org",
+  "license": "GPL (>= 2)",
+  "description": "Graphically explore the dependencies between variables with Flexplot, Linear Modeling, Mixed Modeling, and Generalized Linear Modeling powered by NEO Python SDK and jasp-graphs.",
+  "analyses": [
+    "flexplot",
+    "linmod",
+    "mixedmod",
+    "glinmod"
+  ]
+}

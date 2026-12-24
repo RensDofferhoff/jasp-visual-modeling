@@ -38,7 +38,7 @@ from .flexplot import render_flexplot_chart
 class LinmodOptions(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
-    dependent: str = ""
+    dependent: str = jasp.Var(min_numeric_levels=2)
     dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
     variables: list[str] = Field(default_factory=list)
     variables_types: list[str] = Field(default_factory=list, alias="variables.types")

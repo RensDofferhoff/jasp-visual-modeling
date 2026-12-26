@@ -24,6 +24,7 @@ Form
 			name: "dependent"		;
 			title: qsTr("Dependent Variable");
 			info: qsTr("The variable of interest. This is also called the outcome variable. If only an outcome variable is specified, Flexplot will produce a histogram for numeric data and a barchart for categorical data. If independent variable(s) and/or panelled variable(s) are specified, this variable will be displayed on the Y axis.")
+			allowedColumns: ["scale", "ordinal", "nominal"]
 			singleVariable: true
 			allowTypeChange: true
 			onCountChanged:  nameY.value = count > 0 ? model.data(model.index(0,0)) : ""
@@ -32,6 +33,7 @@ Form
 			name: "variables"		;
 			title: qsTr("Independent Variable(s)") ;
 			id: varlist
+			allowedColumns: ["scale", "ordinal", "nominal"]
 			maxRows: 2
 			allowTypeChange: true
 			height: 70 * jaspTheme.uiScale
@@ -47,6 +49,7 @@ Form
 			title: qsTr("Paneled Variable(s)");
 			info: qsTr("Variables specified in these boxes will be binned (if numeric) then displayed as different subplots. The first variable specified as a panelled variable will form the column plots, while the second will form the row plots.")
 			id: paneledVars
+			allowedColumns: ["scale", "ordinal", "nominal"]
 			maxRows: 2
 			allowTypeChange: true
 			height: 70 * jaspTheme.uiScale

@@ -9,8 +9,8 @@ Form
 	{
 		AvailableVariablesList	{ name: "allVariables" }
 		AssignedVariablesList	{ name: "dependent"		; title: qsTr("Dependent Variable")			; singleVariable: true; allowedColumns: ["scale"]; minNumericLevels: 2	}
-		AssignedVariablesList	{ name: "variables"		; title: qsTr("Independent Variable(s)")	; id: varlist			}
-		AssignedVariablesList	{ name: "rvariables"	; title: qsTr("Random")						; singleVariable: true	}
+		AssignedVariablesList	{ name: "variables"		; title: qsTr("Independent Variable(s)")	; allowedColumns: ["scale", "ordinal", "nominal"] ; id: varlist			}
+		AssignedVariablesList	{ name: "rvariables"	; title: qsTr("Random")						; allowedColumns: ["scale", "ordinal", "nominal"] ; singleVariable: true	}
 	}
 
 	Section

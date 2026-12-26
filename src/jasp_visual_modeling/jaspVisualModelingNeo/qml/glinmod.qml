@@ -10,8 +10,8 @@ Form
 	VariablesForm
 	{
 		AvailableVariablesList	{ name: "allVariables" }
-		AssignedVariablesList	{ name: "dependent"	; title: qsTr("Dependent Variable")			; singleVariable: true	}
-		AssignedVariablesList	{ name: "variables"	; title: qsTr("Independent Variable(s)")	; id: vars				}
+		AssignedVariablesList	{ name: "dependent"	; title: qsTr("Dependent Variable")			; allowedColumns: ["scale", "ordinal", "nominal"] ; singleVariable: true	}
+		AssignedVariablesList	{ name: "variables"	; title: qsTr("Independent Variable(s)")	; allowedColumns: ["scale", "ordinal", "nominal"] ; id: vars				}
 		DropDown
 		{
 			id: family

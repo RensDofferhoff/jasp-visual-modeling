@@ -195,7 +195,7 @@ def _glm_loglik_aic_bic(
     theta: float | None = None,
 ) -> tuple[float, float, float]:
     if family == "Normal":
-        ll = 0.5 * (-n_obs * (math.log(2.0 * math.pi) + 1.0 - math.log(max(n_obs, 1)) + math.log(max(dev, 1e-30))))
+        ll = 0.5 * (-n_obs * (math.log(2.0 * math.pi) + 1.0 - math.log(max(n_obs, 1)) + math.log(max(dev, 1e-300))))
         k_ll = rank + 1
     elif family == "Logistic":
         mc = np.clip(mu, 1e-15, 1.0 - 1e-15)
@@ -233,6 +233,35 @@ def _irls_core(
     start_beta: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, bool, np.ndarray]:
     n, rank = Xa.shape
+    if rank > 0:
+        col_norms = np.linalg.norm(Xa, axis=0) / math.sqrt(max(n, 1))
+        col_scales = np.where((col_norms > 1e4) | ((col_norms > 0.0) & (col_norms < 1e-4)), col_norms, 1.0)
+        Xs = Xa / col_scales[None, :]
+    else:
+        col_scales = np.ones(0, dtype=np.float64)
+        Xs = Xa
+
+    if family == "Normal" and link == "identity":
+        y_abs_max = float(np.max(np.abs(y))) if y.size > 0 else 0.0
+        y_scale = y_abs_max if (math.isfinite(y_abs_max) and (y_abs_max > 1e4 or (0.0 < y_abs_max < 1e-4))) else 1.0
+        ys = y / y_scale
+        Q_n, R_n = np.linalg.qr(Xs, mode="reduced")
+        beta_s = np.linalg.solve(R_n, Q_n.T @ ys) if rank > 0 else np.zeros(0, dtype=np.float64)
+        eta_s = Xs @ beta_s if rank > 0 else np.zeros(n, dtype=np.float64)
+        try:
+            R_inv = np.linalg.inv(R_n)
+            xtwx_inv_s = R_inv @ R_inv.T
+        except np.linalg.LinAlgError:
+            xtwx_inv_s = np.linalg.pinv(Xs.T @ Xs)
+        beta = beta_s * (y_scale / col_scales) if rank > 0 else beta_s
+        eta = eta_s * y_scale
+        mu = eta
+        dev_final = float(np.sum((ys - eta_s) ** 2)) * (y_scale * y_scale)
+        inv_c = 1.0 / col_scales if rank > 0 else np.ones(0, dtype=np.float64)
+        xtwx_inv = xtwx_inv_s * np.outer(inv_c, inv_c) if rank > 0 else xtwx_inv_s
+        return beta, eta, mu, dev_final, True, xtwx_inv
+
+    start_beta_s = start_beta * col_scales if (start_beta is not None and rank > 0) else start_beta
     if family == "Logistic":
         mu = (y + 0.5) / 2.0
     elif family in ("Poisson", "negativebinomial"):
@@ -243,12 +272,12 @@ def _irls_core(
         mu = y.copy()
 
     use_start = False
-    if start_beta is not None and rank > 0:
-        eta_t = Xa @ start_beta
+    if start_beta_s is not None and rank > 0:
+        eta_t = Xs @ start_beta_s
         if _valid_eta(family, link, eta_t):
             mu_t = link_inv(link, eta_t)
             if _valid_mu(family, mu_t):
-                beta = start_beta.copy()
+                beta = start_beta_s.copy()
                 eta = eta_t
                 mu = mu_t
                 use_start = True
@@ -271,7 +300,7 @@ def _irls_core(
         z = eta + (y - mu) / dmu
         sq_w = np.sqrt(wt)
         try:
-            beta_new, *_ = np.linalg.lstsq(Xa * sq_w[:, None], z * sq_w, rcond=None)
+            beta_new, *_ = np.linalg.lstsq(Xs * sq_w[:, None], z * sq_w, rcond=None)
         except np.linalg.LinAlgError:
             break
 
@@ -281,7 +310,7 @@ def _irls_core(
         rel = math.inf
         for _ in range(25):
             cand = beta + scale * step
-            eta_c = Xa @ cand
+            eta_c = Xs @ cand
             if _valid_eta(family, link, eta_c):
                 mu_c = link_inv(link, eta_c)
                 if _valid_mu(family, mu_c):
@@ -305,19 +334,22 @@ def _irls_core(
             converged = True
             break
 
-    eta = Xa @ beta
+    eta = Xs @ beta
     mu = link_inv(link, eta)
     v_mu = _family_var(family, mu, theta=theta)
     dmu = _dmu_deta(link, mu)
     wt = np.maximum((dmu * dmu) / v_mu, 1e-14)
-    _, R = np.linalg.qr(Xa * np.sqrt(wt)[:, None], mode="reduced")
+    _, R = np.linalg.qr(Xs * np.sqrt(wt)[:, None], mode="reduced")
     try:
         R_inv = np.linalg.inv(R)
-        xtwx_inv = R_inv @ R_inv.T
+        xtwx_inv_s = R_inv @ R_inv.T
     except np.linalg.LinAlgError:
-        xtwx_inv = np.linalg.pinv((Xa.T * wt) @ Xa)
+        xtwx_inv_s = np.linalg.pinv((Xs.T * wt) @ Xs)
+    beta_orig = beta / col_scales if rank > 0 else beta
+    inv_c = 1.0 / col_scales if rank > 0 else np.ones(0, dtype=np.float64)
+    xtwx_inv = xtwx_inv_s * np.outer(inv_c, inv_c) if rank > 0 else xtwx_inv_s
     dev_final = float(np.sum(_dev_resids(family, y, mu, theta=theta)))
-    return beta, eta, mu, dev_final, converged, xtwx_inv
+    return beta_orig, eta, mu, dev_final, converged, xtwx_inv
 
 
 def _estimate_nb_theta(y: np.ndarray, mu: np.ndarray) -> tuple[float, float]:
@@ -369,10 +401,9 @@ def fit_glm(
 
     if keep_idx is None:
         if p > 0:
-            _, R_chk = np.linalg.qr(X, mode="reduced")
-            diag_r = np.abs(np.diag(R_chk))
-            r_tol = 1e-7 * (diag_r[0] if diag_r[0] > 0.0 else 1.0)
-            keep_idx = [j for j in range(p) if diag_r[j] > r_tol]
+            from ._common import qr_independent_cols
+
+            keep_idx = qr_independent_cols(X, tol=1e-7)
             if not keep_idx:
                 keep_idx = [0]
         else:
@@ -420,9 +451,12 @@ def fit_glm(
 
     # Null model (intercept-only) deviance and log-likelihood
     th_arg = theta_est if theta_est is not None else 1.0
-    mu_null = np.full(n, max(float(np.mean(y)), 1e-12), dtype=np.float64)
-    if family == "Logistic":
-        mu_null = np.clip(mu_null, 1e-15, 1.0 - 1e-15)
+    if family == "Normal":
+        mu_null = np.full(n, float(np.mean(y)), dtype=np.float64)
+    else:
+        mu_null = np.full(n, max(float(np.mean(y)), 1e-12), dtype=np.float64)
+        if family == "Logistic":
+            mu_null = np.clip(mu_null, 1e-15, 1.0 - 1e-15)
     null_dev = float(np.sum(_dev_resids(family, y, mu_null, theta=th_arg)))
     ll_null, _, _ = _glm_loglik_aic_bic(family, y, mu_null, null_dev, 1, n, theta=theta_est)
     ll_full, aic, bic = _glm_loglik_aic_bic(family, y, mu, dev_final, rank, n, theta=theta_est)
@@ -452,7 +486,7 @@ def fit_glm(
     for loc, orig in enumerate(keep_idx):
         b_j = float(beta_a[loc])
         s_j = math.sqrt(max(float(vcov_a[loc, loc]), 0.0))
-        t_j = b_j / s_j if s_j > 1e-15 else math.nan
+        t_j = b_j / s_j if (math.isfinite(s_j) and s_j > 0.0) else math.nan
         if math.isfinite(t_j):
             pv = (
                 float(2.0 * sp_stats.t.sf(abs(t_j), df=max(df_r, 1)))

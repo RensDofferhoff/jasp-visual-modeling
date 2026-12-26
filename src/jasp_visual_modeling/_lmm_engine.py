@@ -480,23 +480,40 @@ def fit_lmm(
     if n_obs <= p + 1:
         raise ValueError("Insufficient observations relative to fixed-effect parameters.")
 
-    g_zz, g_zx, g_zy, G_xx, g_xy, yty = _build_group_sufficient(X, y, block)
-    theta_hat, sigma_hat, beta_hat, u_mat, vcov_u, crit, converged = _optimize_lmm(
+    # Scale extreme response / predictor magnitudes so REML & Satterthwaite Hessian stay O(1)
+    y_abs_max = float(np.max(np.abs(y))) if y.size > 0 else 0.0
+    y_scale = y_abs_max if (math.isfinite(y_abs_max) and (y_abs_max > 1e4 or (0.0 < y_abs_max < 1e-4))) else 1.0
+    y_s = y / y_scale
+
+    if p > 0:
+        col_rms = np.linalg.norm(X, axis=0) / math.sqrt(max(n_obs, 1))
+        x_scales = np.where((col_rms > 1e4) | ((col_rms > 0.0) & (col_rms < 1e-4)), col_rms, 1.0)
+        X_s = X / x_scales[None, :]
+    else:
+        x_scales = np.ones(0, dtype=np.float64)
+        X_s = X
+
+    g_zz, g_zx, g_zy, G_xx, g_xy, yty = _build_group_sufficient(X_s, y_s, block)
+    theta_hat, sigma_s, beta_s, u_mat_s, vcov_u_s, crit_s, converged = _optimize_lmm(
         n_obs, p, jg, q, g_zz, g_zx, g_zy, G_xx, g_xy, yty, reml=reml
     )
 
     T = _unpack_lower_tri(theta_hat, q)
+    sigma2_s = sigma_s * sigma_s
+    psi_s = sigma2_s * (T @ T.T)
+    sigma_hat = sigma_s * y_scale
     sigma2 = sigma_hat * sigma_hat
-    psi = sigma2 * (T @ T.T)
-    b_mat = u_mat @ T.T  # (jg, q) BLUPs: b_j = T u_j (u_mat is already in y-scale)
+    psi = psi_s * (y_scale * y_scale)
+    b_mat_s = u_mat_s @ T.T
+    b_mat = b_mat_s * y_scale  # (jg, q) BLUPs in original y-scale
 
-    # Check singularity
+    # Check singularity (in scale-invariant psi_s / theta_hat coordinates)
     _, _, diag_idx = _theta_bounds_and_init(q)
     is_singular = any(theta_hat[d] <= 1e-5 for d in diag_idx)
     if not is_singular and q > 1:
-        sds = np.sqrt(np.maximum(np.diag(psi), 0.0))
-        if np.all(sds > 1e-12):
-            corr = psi / np.outer(sds, sds)
+        sds_s = np.sqrt(np.maximum(np.diag(psi_s), 0.0))
+        if np.all(sds_s > 1e-12):
+            corr = psi_s / np.outer(sds_s, sds_s)
             off = corr[~np.eye(q, dtype=bool)]
             if np.any(np.abs(off) > 0.9999):
                 is_singular = True
@@ -505,24 +522,42 @@ def fit_lmm(
     if not converged:
         messages.append("REML/ML optimizer did not strictly satisfy gradient tolerances; results are best iterate.")
 
-    vcov = sigma2 * vcov_u if p > 0 else np.empty((0, 0), dtype=np.float64)
-    se = np.sqrt(np.maximum(np.diag(vcov), 0.0)) if p > 0 else np.empty(0, dtype=np.float64)
-    t_val = np.where(se > 1e-15, beta_hat / se, np.nan) if p > 0 else np.empty(0, dtype=np.float64)
+    vcov_s = sigma2_s * vcov_u_s if p > 0 else np.empty((0, 0), dtype=np.float64)
+    se_s = np.sqrt(np.maximum(np.diag(vcov_s), 0.0)) if p > 0 else np.empty(0, dtype=np.float64)
+    t_val = np.where(se_s > 0.0, beta_s / se_s, np.nan) if p > 0 else np.empty(0, dtype=np.float64)
     df_satt = _satterthwaite_dfs(
-        theta_hat, sigma_hat, vcov, n_obs, p, jg, q, g_zz, g_zx, g_zy, G_xx, g_xy, yty, reml=reml
+        theta_hat, sigma_s, vcov_s, n_obs, p, jg, q, g_zz, g_zx, g_zy, G_xx, g_xy, yty, reml=reml
     )
     p_val = np.array(
         [float(2.0 * sp_stats.t.sf(abs(t), df=d)) if math.isfinite(t) else math.nan for t, d in zip(t_val, df_satt)],
         dtype=np.float64,
     )
     t_crit = np.array([float(sp_stats.t.ppf(0.975, df=d)) for d in df_satt], dtype=np.float64) if p > 0 else np.empty(0)
+
+    if p > 0:
+        scale_vec = y_scale / x_scales
+        beta_hat = beta_s * scale_vec
+        se = se_s * scale_vec
+        vcov = vcov_s * np.outer(scale_vec, scale_vec)
+    else:
+        beta_hat = beta_s
+        se = se_s
+        vcov = vcov_s
     ci_lo = beta_hat - t_crit * se if p > 0 else np.empty(0)
     ci_hi = beta_hat + t_crit * se if p > 0 else np.empty(0)
 
-    fitted_marg = X @ beta_hat if p > 0 else np.zeros(n_obs, dtype=np.float64)
-    ran_contrib = np.sum(block.z_rows * b_mat[block.group_idx], axis=1)
-    fitted_cond = fitted_marg + ran_contrib
+    fitted_marg_s = X_s @ beta_s if p > 0 else np.zeros(n_obs, dtype=np.float64)
+    ran_contrib_s = np.sum(block.z_rows * b_mat_s[block.group_idx], axis=1)
+    fitted_cond_s = fitted_marg_s + ran_contrib_s
+    fitted_marg = fitted_marg_s * y_scale
+    fitted_cond = fitted_cond_s * y_scale
     residuals = y - fitted_cond
+
+    # Exact Jacobian adjustment for crit = -2 logLik in original y / X units
+    df_crit = max(n_obs - p, 1) if reml else max(n_obs, 1)
+    crit = crit_s + 2.0 * df_crit * math.log(y_scale)
+    if reml and p > 0:
+        crit += 2.0 * float(np.sum(np.log(x_scales)))
 
     # Log-likelihood, AIC, BIC (standard REML/ML count k = p + n_theta + 1)
     loglik = -0.5 * crit
@@ -530,7 +565,7 @@ def fit_lmm(
     aic = crit + 2.0 * n_params
     bic = crit + math.log(max(n_obs, 1)) * n_params
 
-    # Exact ICC from intercept-only null random-intercept model
+    # Exact ICC from intercept-only null random-intercept model (scale-invariant in y_s)
     null_block = RandomBlock(
         group_name=block.group_name,
         group_levels=block.group_levels,
@@ -539,22 +574,21 @@ def fit_lmm(
         z_rows=np.ones((n_obs, 1), dtype=np.float64),
     )
     if p == 1 and q == 1 and np.allclose(X[:, 0], 1.0) and np.allclose(block.z_rows[:, 0], 1.0):
-        tau0_sq = float(psi[0, 0])
-        icc_null = tau0_sq / (tau0_sq + sigma2) if (tau0_sq + sigma2) > 0.0 else 0.0
+        tau0_sq = float(psi_s[0, 0])
+        icc_null = tau0_sq / (tau0_sq + sigma2_s) if (tau0_sq + sigma2_s) > 0.0 else 0.0
     else:
         gzz0, gzx0, gzy0, gxx0, gxy0, yty0 = _build_group_sufficient(
-            np.ones((n_obs, 1), dtype=np.float64), y, null_block
+            np.ones((n_obs, 1), dtype=np.float64), y_s, null_block
         )
         th0, sig0, *_ = _optimize_lmm(n_obs, 1, jg, 1, gzz0, gzx0, gzy0, gxx0, gxy0, yty0, reml=True)
         sig0_sq = sig0 * sig0
         tau0_sq = (float(th0[0]) ** 2) * sig0_sq
         icc_null = tau0_sq / (tau0_sq + sig0_sq) if (tau0_sq + sig0_sq) > 0.0 else 0.0
 
-    # Nakagawa & Schielzeth (2013) marginal & conditional R²
-    var_f = float(np.var(fitted_marg, ddof=0)) if p > 0 else 0.0
-    # Mean random-effect variance across observations: mean_i(z_i^T Psi z_i)
-    var_r = float(np.mean(np.sum((block.z_rows @ psi) * block.z_rows, axis=1)))
-    denom_r2 = var_f + var_r + sigma2
+    # Nakagawa & Schielzeth (2013) marginal & conditional R² (computed in unit y_s scale)
+    var_f = float(np.var(fitted_marg_s, ddof=0)) if p > 0 else 0.0
+    var_r = float(np.mean(np.sum((block.z_rows @ psi_s) * block.z_rows, axis=1)))
+    denom_r2 = var_f + var_r + sigma2_s
     r2_marg = var_f / denom_r2 if denom_r2 > 0.0 else 0.0
     r2_cond = (var_f + var_r) / denom_r2 if denom_r2 > 0.0 else 0.0
 

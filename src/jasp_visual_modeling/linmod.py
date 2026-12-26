@@ -114,23 +114,39 @@ class LinmodOptions(BaseModel):
 
 
 def _fit_ols(X: np.ndarray, y: np.ndarray, keep_cols: list[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int]:
-    """Return `(beta_full, vcov_kept, resid, rss, sigma2, df_resid)` for OLS."""
+    """Return `(beta_full, vcov_kept, resid, rss, sigma2, df_resid)` for scale-safe OLS."""
     n, p = X.shape
     rank = len(keep_cols)
     Xa = X[:, keep_cols]
-    Q, R = np.linalg.qr(Xa, mode="reduced")
-    beta_a = np.linalg.solve(R, Q.T @ y)
-    fitted = Xa @ beta_a
-    resid = y - fitted
-    rss = float(np.dot(resid, resid))
+    col_norms = np.linalg.norm(Xa, axis=0) / math.sqrt(max(n, 1))
+    col_scales = np.where((col_norms > 1e4) | ((col_norms > 0.0) & (col_norms < 1e-4)), col_norms, 1.0)
+    y_abs_max = float(np.max(np.abs(y))) if y.size > 0 else 0.0
+    y_scale = y_abs_max if (math.isfinite(y_abs_max) and (y_abs_max > 1e4 or (0.0 < y_abs_max < 1e-4))) else 1.0
+
+    Xs = Xa / col_scales[None, :]
+    ys = y / y_scale
+    Q, R = np.linalg.qr(Xs, mode="reduced")
+    beta_s = np.linalg.solve(R, Q.T @ ys)
+    fitted_s = Xs @ beta_s
+    resid_s = ys - fitted_s
+    rss_s = float(np.dot(resid_s, resid_s))
     df_r = n - rank
-    sigma2 = rss / df_r if df_r > 0 else math.nan
+    sigma2_s = rss_s / df_r if df_r > 0 else math.nan
     try:
         R_inv = np.linalg.inv(R)
-        xtx_inv = R_inv @ R_inv.T
+        xtx_inv_s = R_inv @ R_inv.T
     except np.linalg.LinAlgError:
-        xtx_inv = np.linalg.pinv(Xa.T @ Xa)
-    vcov_kept = sigma2 * xtx_inv if math.isfinite(sigma2) else np.full((rank, rank), math.nan)
+        xtx_inv_s = np.linalg.pinv(Xs.T @ Xs)
+    beta_a = beta_s * (y_scale / col_scales)
+    resid = resid_s * y_scale
+    y_scale2 = y_scale * y_scale
+    rss = rss_s * y_scale2
+    sigma2 = sigma2_s * y_scale2 if math.isfinite(sigma2_s) else math.nan
+    if math.isfinite(sigma2_s):
+        scale_vec = y_scale / col_scales
+        vcov_kept = sigma2_s * (xtx_inv_s * np.outer(scale_vec, scale_vec))
+    else:
+        vcov_kept = np.full((rank, rank), math.nan)
     beta_full = np.full(p, math.nan, dtype=np.float64)
     for loc, orig in enumerate(keep_cols):
         beta_full[orig] = float(beta_a[loc])
@@ -139,7 +155,7 @@ def _fit_ols(X: np.ndarray, y: np.ndarray, keep_cols: list[int]) -> tuple[np.nda
 
 def _ols_bic_aic(rss: float, n: int, rank: int) -> tuple[float, float]:
     k = rank + 1
-    ll = -0.5 * n * (math.log(2.0 * math.pi) + 1.0 - math.log(max(n, 1)) + math.log(max(rss, 1e-30)))
+    ll = -0.5 * n * (math.log(2.0 * math.pi) + 1.0 - math.log(max(n, 1)) + math.log(max(rss, 1e-300)))
     return float(-2.0 * ll + 2.0 * k), float(-2.0 * ll + math.log(max(n, 1)) * k)
 
 
@@ -200,9 +216,9 @@ def _compute_emm_and_diffs(
             c_vec = l_vecs[b] - l_vecs[a]
             d_est = float(np.dot(c_vec, beta_kept))
             d_se = math.sqrt(max(float(c_vec @ vcov_kept @ c_vec), 0.0))
-            t_d = d_est / d_se if d_se > 1e-15 else math.nan
+            t_d = d_est / d_se if (math.isfinite(d_se) and d_se > 0.0) else math.nan
             p_d = float(2.0 * sp_stats.t.sf(abs(t_d), df=df_resid)) if math.isfinite(t_d) else math.nan
-            cohen_d = d_est / sigma if sigma > 1e-15 else math.nan
+            cohen_d = d_est / sigma if (math.isfinite(sigma) and sigma > 0.0) else math.nan
             diff_rows.append(
                 {
                     "var": disp,
@@ -288,7 +304,7 @@ def fit_linmod_step(
         loc = keep_pos[j]
         est = float(beta_full[j])
         se_j = math.sqrt(max(float(vcov_kept[loc, loc]), 0.0))
-        t_j = est / se_j if se_j > 1e-15 else math.nan
+        t_j = est / se_j if (math.isfinite(se_j) and se_j > 0.0) else math.nan
         p_j = float(2.0 * sp_stats.t.sf(abs(t_j), df=df_r)) if math.isfinite(t_j) else math.nan
         slopes_rows.append(
             {
@@ -314,7 +330,7 @@ def fit_linmod_step(
         ss_term = max(0.0, rss_red - rss)
         df_t = rank - len(kept_red)
         semi_r2 = ss_term / tss if tss > 0.0 else 0.0
-        f_t = (ss_term / df_t) / sigma2 if (df_t > 0 and sigma2 > 1e-15) else math.nan
+        f_t = (ss_term / df_t) / sigma2 if (df_t > 0 and math.isfinite(sigma2) and sigma2 > 0.0) else math.nan
         p_t = float(sp_stats.f.sf(f_t, df_t, df_r)) if math.isfinite(f_t) else math.nan
         aic_red, bic_red = _ols_bic_aic(rss_red, n, len(kept_red))
         term_rows.append(

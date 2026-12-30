@@ -1,22 +1,41 @@
-"""Shared QML coercion, factor ordering, design matrix compiler, smoothers, and plot helpers."""
+"""Shared QML coercion, factor ordering, design matrix compiler, and plot helpers for `jaspVisualModelingNeo`.
+
+Delegates palettes, KDE, Flexplot binning/beeswarm/summaries/labelExpr to `jasp_graphs`,
+QR column rank selection to `jasp_stats.design`, and LOESS/polynomial smoothers to `jasp_stats.timeseries`.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-import json
 import math
 import re
-from typing import Any, Literal, Sequence
+from typing import Any, Sequence
 
 import altair as alt
 import numpy as np
 import polars as pl
-from scipy import stats as sp_stats
 
 import jasp
 import jasp_graphs as jg
 from jasp.time import is_numeric_column
-from jasp_stats import bw_nrd0, r_quantile
+from jasp_graphs import (
+    EXTRA_DISCRETE_PALETTES as _DISCRETE_PALETTES,
+    discrete_color_scale as _jg_discrete_color_scale,
+    fft_gaussian_kde,
+    resolve_discrete_palette as _jg_resolve_discrete_palette,
+)
+from jasp_graphs.flexplot import (
+    beeswarm_offsets,
+    bin_continuous,
+    build_label_expr,
+    compute_panel_summary as categorical_summary,
+)
+from jasp_stats.design import qr_independent_cols
+from jasp_stats.timeseries import (
+    fit_smoother_1d,
+    loess_1d,
+    loess_eval_weights as _loess_eval_weights,
+)
 
 
 # ── Factor Levels & Complete-Case Projection ─────────────────────────────────
@@ -49,19 +68,7 @@ def extract_complete_df(
     return df, rids
 
 
-# ── Palettes ─────────────────────────────────────────────────────────────────
-
-
-_DISCRETE_PALETTES: dict[str, list[str]] = {
-    "ggplot default": ["#F8766D", "#00BA38", "#619CFF", "#C77CFF", "#00BFC4", "#B79F00", "#F564E3", "#00B0F6"],
-    "nature": ["#E64B35", "#4DBBD5", "#00A087", "#3C5488", "#F39B7F", "#8491B4", "#91D1C2", "#DC0000"],
-    "aaas": ["#3B4992", "#EE0000", "#008B45", "#631879", "#008280", "#BB0021", "#5F559B", "#A20056"],
-    "lancet": ["#00468B", "#ED0000", "#42B540", "#0099B4", "#925E9F", "#FDAF91", "#AD002A", "#ADB6B6"],
-    "jco": ["#0073C2", "#EFC000", "#868686", "#CD534C", "#7AA6DC", "#003C67", "#8F7700", "#3B3B3B"],
-    "tron": ["#FF410D", "#6EE2FF", "#F7C530", "#95CC5E", "#D0DFE6", "#F79D1E", "#748AA6", "#2CA02C"],
-    "colorblind": ["#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#999999"],
-    "jasp": ["#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#F0E442", "#333333"],
-}
+# ── Palettes (defaulting to Flexplot's "GGplot Default") ─────────────────────
 
 
 def resolve_discrete_palette(
@@ -70,19 +77,8 @@ def resolve_discrete_palette(
     *,
     grayscale: bool = False,
 ) -> list[str]:
-    """Return `n` hex colors for discrete groups (honoring grayscale)."""
-    n_eff = max(1, int(n))
-    if grayscale:
-        if n_eff == 1:
-            return ["#303030"]
-        shades = np.linspace(35, 195, n_eff)
-        return [f"#{int(round(v)):02X}{int(round(v)):02X}{int(round(v)):02X}" for v in shades]
-    key = (name or "GGplot Default").strip().lower()
-    pal = _DISCRETE_PALETTES.get(key)
-    if pal is None:
-        pal_jg = jg.resolve_palette(key)
-        pal = list(pal_jg) if pal_jg else _DISCRETE_PALETTES["ggplot default"]
-    return [pal[i % len(pal)] for i in range(n_eff)]
+    """Return `n` hex colors for discrete groups (honoring grayscale, defaulting to GGplot Default)."""
+    return _jg_resolve_discrete_palette(name or "GGplot Default", n, grayscale=grayscale)
 
 
 def discrete_color_scale(
@@ -91,9 +87,7 @@ def discrete_color_scale(
     *,
     grayscale: bool = False,
 ) -> alt.Scale:
-    dom = [str(d) for d in domain]
-    rng = resolve_discrete_palette(palette_name, len(dom), grayscale=grayscale)
-    return alt.Scale(domain=dom, range=rng)
+    return _jg_discrete_color_scale(domain, palette_name or "GGplot Default", grayscale=grayscale)
 
 
 # ── Interaction Term Parsing & Design Matrix Compiler ────────────────────────
@@ -146,13 +140,11 @@ def parse_interaction_terms(
                 if idx < len(pflags):
                     flag_val = pflags[idx]
             elif isinstance(item, str) and item:
-                # Handle "a:b" or "a*b" syntax
                 comps_raw = [p.strip() for p in re.split(r"[:*×]", item) if p.strip()]
                 if idx < len(pflags):
                     flag_val = pflags[idx]
 
             comps = [c for c in jasp.qml.coerce_str_list(comps_raw) if c in var_set]
-            # Preserve unique components sorted by input order for canonical matching
             uniq_comps = tuple(sorted(dict.fromkeys(comps), key=lambda c: var_pos[c]))
             if not uniq_comps or uniq_comps in seen_keys:
                 continue
@@ -167,11 +159,11 @@ def parse_interaction_terms(
 
 @dataclass
 class ColSpec:
-    term_idx: int  # Index into `DesignSpec.terms` (0 for intercept if present)
+    term_idx: int  # Index into `DesignSpec.terms` (-1 for intercept if present)
     term_label: str  # Human-readable term label (D11-decoded)
     col_label: str  # Human-readable coefficient label (D11-decoded)
     components: tuple[str, ...]
-    # List of (var_name, power_or_level): ("__num__", int_power) or ("__cat__", level_str)
+    # List of (var_name, kind, power_or_level): ("__num__", int_power) or ("__cat__", level_str)
     factors: tuple[tuple[str, str, int | str], ...]
 
 
@@ -262,27 +254,30 @@ def build_design_matrix(
         t_key = jasp.safe_slug_id("t", f"{'_'.join(components)}_p{power}", t_idx)
         tspec = TermSpec(key=t_key, label=t_label, components=components, power=power, col_indices=[])
 
-        # Build per-component basis columns: list of (label_part, vec, factor_tuple)
         comp_bases: list[list[tuple[str, np.ndarray, tuple[str, str, int | str]]]] = []
         for c in components:
             disp = display_map[c]
             if var_is_num[c]:
                 arr = num_arrays[c]
                 lbl = f"{disp}^{power}" if power > 1 else disp
-                comp_bases.append([(lbl, arr ** power, (c, "__num__", power))])
+                comp_bases.append([(lbl, arr**power, (c, "__num__", power))])
             else:
                 lvls = var_levels[c]
                 if len(lvls) <= 1:
-                    return  # Constant factor adds no non-intercept contrast columns
+                    return
                 s_arr = np.array(str_arrays[c], dtype=object)
                 basis: list[tuple[str, np.ndarray, tuple[str, str, int | str]]] = []
-                for lv in lvls[1:]:  # First level is reference (treatment coding)
+                for lv in lvls[1:]:
                     vec = (s_arr == lv).astype(np.float64)
                     basis.append((f"{disp} ({lv} - {lvls[0]})", vec, (c, "__cat__", lv)))
                 comp_bases.append(basis)
 
-        # Cartesian product across interaction components
-        def _recurse(depth: int, cur_lbls: list[str], cur_vec: np.ndarray, cur_facs: list[tuple[str, str, int | str]]) -> None:
+        def _recurse(
+            depth: int,
+            cur_lbls: list[str],
+            cur_vec: np.ndarray,
+            cur_facs: list[tuple[str, str, int | str]],
+        ) -> None:
             if depth == len(comp_bases):
                 c_idx = len(cols_data)
                 cols_data.append(cur_vec)
@@ -336,345 +331,13 @@ def eval_design_rows(design: DesignSpec, rows: Sequence[dict[str, Any]]) -> np.n
             if kind == "__num__":
                 pwr = int(val)
                 vals = np.array([float(r[v_name]) for r in rows], dtype=np.float64)
-                col *= vals ** pwr
+                col *= vals**pwr
             else:
                 target = str(val)
                 match = np.array([1.0 if str(r[v_name]) == target else 0.0 for r in rows], dtype=np.float64)
                 col *= match
         X_new[:, j] = col
     return X_new
-
-
-def qr_independent_cols(X: np.ndarray, tol: float = 1e-10) -> list[int]:
-    """Identify linearly independent column indices via column-scaled QR (matching R `lm` aliasing)."""
-    n, p = X.shape
-    if p == 0:
-        return []
-    norms = np.linalg.norm(X, axis=0)
-    nonzero = np.where(norms > 0.0)[0]
-    if len(nonzero) == 0:
-        return []
-    Xs = np.zeros_like(X, dtype=np.float64)
-    Xs[:, nonzero] = X[:, nonzero] / norms[nonzero]
-    keep: list[int] = []
-    # Incremental orthonormal basis check preserves input column order (like R `qr(X)$pivot`)
-    q_cols: list[np.ndarray] = []
-    for j in range(p):
-        if norms[j] <= 0.0:
-            continue
-        v = Xs[:, j].copy()
-        for q in q_cols:
-            v -= float(np.dot(q, v)) * q
-        # Re-orthogonalize once for stability
-        for q in q_cols:
-            v -= float(np.dot(q, v)) * q
-        v_norm = float(np.linalg.norm(v))
-        if v_norm > tol and len(q_cols) < n:
-            q_cols.append(v / v_norm)
-            keep.append(j)
-    return keep
-
-
-# ── KDE, Binning, Beeswarm Jitter, Summary Intervals & Smoothers ─────────────
-
-
-def fft_gaussian_kde(
-    values: np.ndarray,
-    *,
-    n_grid: int = 128,
-    bw: float | None = None,
-    cut: float = 3.0,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Binned FFT Gaussian KDE matching R `stats::density.default`."""
-    arr = np.asarray(values, dtype=np.float64)
-    arr = arr[np.isfinite(arr)]
-    n = len(arr)
-    if n < 2:
-        raise ValueError("KDE requires at least 2 finite values")
-    bandwidth = bw if (bw is not None and bw > 0.0) else bw_nrd0(arr)
-    if bandwidth <= 0.0 or not math.isfinite(bandwidth):
-        raise ValueError("KDE bandwidth must be positive and finite")
-    lo = float(arr.min()) - cut * bandwidth
-    hi = float(arr.max()) + cut * bandwidth
-    if hi <= lo:
-        hi = lo + 1.0
-    m = 1
-    while m < n_grid:
-        m <<= 1
-    step = (hi - lo) / (m - 1)
-    pos = (arr - lo) / step
-    idx_lo = np.floor(pos).astype(np.int64)
-    frac = pos - idx_lo
-    weights = np.zeros(2 * m, dtype=np.float64)
-    valid_lo = (idx_lo >= 0) & (idx_lo < m)
-    valid_hi = (idx_lo + 1 >= 0) & (idx_lo + 1 < m)
-    np.add.at(weights, idx_lo[valid_lo], (1.0 - frac[valid_lo]) / n)
-    np.add.at(weights, idx_lo[valid_hi] + 1, frac[valid_hi] / n)
-    kords = np.fft.fftfreq(2 * m, d=step)
-    kernel_ft = np.exp(-2.0 * (math.pi * bandwidth * kords) ** 2)
-    y_full = np.fft.ifft(np.fft.fft(weights) * kernel_ft).real / step
-    return np.linspace(lo, hi, m), np.maximum(0.0, y_full[:m]), bandwidth
-
-
-def bin_continuous(values: np.ndarray, n_bins: int = 3) -> tuple[list[str], list[str]]:
-    """Bin numeric array into ordered quantile intervals (`[a, b]`, `(b, c]`, `(c, d]`)."""
-    arr = np.asarray(values, dtype=np.float64)
-    fin = arr[np.isfinite(arr)]
-    if len(fin) == 0:
-        return ([""] * len(arr), [])
-    lo, hi = float(np.min(fin)), float(np.max(fin))
-    if hi <= lo:
-        lbl = f"{lo:.3g}"
-        return ([lbl] * len(arr), [lbl])
-    probs = [i / n_bins for i in range(1, n_bins)]
-    cuts = r_quantile(fin, probs, qtype=7).tolist()
-    edges = [lo] + [float(c) for c in cuts] + [hi]
-    dedup = [edges[0]]
-    for e in edges[1:]:
-        if e > dedup[-1] + 1e-12:
-            dedup.append(e)
-    if len(dedup) < 3:
-        dedup = np.linspace(lo, hi, n_bins + 1).tolist()
-    k = len(dedup) - 1
-    labels: list[str] = [
-        f"{'[' if i == 0 else '('}{dedup[i]:.3g}, {dedup[i + 1]:.3g}]"
-        for i in range(k)
-    ]
-    out: list[str] = []
-    for v in arr.tolist():
-        if not math.isfinite(v):
-            out.append("")
-            continue
-        b_idx = k - 1
-        for i in range(k):
-            if v <= dedup[i + 1]:
-                b_idx = i
-                break
-        out.append(labels[b_idx])
-    return out, labels
-
-
-def beeswarm_offsets(values: np.ndarray, max_jitter: float, rng: np.random.Generator) -> np.ndarray:
-    """Density-proportional deterministic horizontal jitter matching Flexplot's beeswarm points."""
-    n = len(values)
-    if n == 0 or max_jitter <= 0.0:
-        return np.zeros(n, dtype=np.float64)
-    raw = rng.uniform(-max_jitter, max_jitter, size=n)
-    if n < 3 or float(np.ptp(values)) == 0.0:
-        return raw
-    try:
-        xg, dg, _ = fft_gaussian_kde(values, n_grid=128)
-        peak = float(np.max(dg))
-        if peak > 0.0:
-            w = np.interp(values, xg, dg) / peak
-            return raw * np.clip(w, 0.15, 1.0)
-    except ValueError:
-        pass
-    return raw
-
-
-def categorical_summary(
-    vals: np.ndarray,
-    intervals: Literal["Quartiles", "Standard errors", "Standard deviations"],
-) -> tuple[float, float, float]:
-    """Return `(center, lo, hi)` for categorical predictor summaries matching Flexplot."""
-    n = len(vals)
-    if n == 0:
-        return (math.nan, math.nan, math.nan)
-    if intervals == "Quartiles":
-        q1, med, q3 = r_quantile(vals, [0.25, 0.5, 0.75], qtype=7).tolist()
-        return (float(med), float(q1), float(q3))
-    mu = float(np.mean(vals))
-    if n < 2:
-        return (mu, mu, mu)
-    sd_v = float(np.std(vals, ddof=1))
-    if intervals == "Standard deviations":
-        return (mu, mu - sd_v, mu + sd_v)
-    se_v = sd_v / math.sqrt(n)
-    t_crit = float(sp_stats.t.ppf(0.975, df=n - 1))
-    return (mu, mu - t_crit * se_v, mu + t_crit * se_v)
-
-
-def _loess_eval_weights(x: np.ndarray, x0: float, q: int) -> tuple[np.ndarray, np.ndarray]:
-    n = len(x)
-    dist = np.abs(x - x0)
-    idx = np.argsort(dist, kind="mergesort")[:q]
-    d_max = float(dist[idx[-1]])
-    if d_max <= 0.0:
-        row = np.zeros(n, dtype=np.float64)
-        row[idx] = 1.0 / len(idx)
-        return idx, row
-    u = dist[idx] / d_max
-    w = np.where(u < 1.0, (1.0 - u**3) ** 3, 0.0)
-    if int(np.sum(w > 0.0)) < min(3, q):
-        u = dist[idx] / (d_max * 1.0001)
-        w = (1.0 - u**3) ** 3
-    x_sub = x[idx]
-    xw = (x_sub - x0) / d_max
-    n_uniq = int(np.unique(x_sub[w > 0.0]).size)
-    deg = 2 if (n_uniq >= 3 and q >= 4) else (1 if n_uniq >= 2 else 0)
-    while deg >= 1:
-        cols = [np.ones(len(idx), dtype=np.float64), xw]
-        if deg == 2:
-            cols.append(xw * xw)
-        X = np.column_stack(cols)
-        XtW = X.T * w
-        XtWX = XtW @ X
-        e0 = np.zeros(deg + 1, dtype=np.float64)
-        e0[0] = 1.0
-        try:
-            cond = float(np.linalg.cond(XtWX))
-            if math.isfinite(cond) and cond < 1e10:
-                c = np.linalg.solve(XtWX, e0)
-                row = np.zeros(n, dtype=np.float64)
-                row[idx] = c @ XtW
-                return idx, row
-        except np.linalg.LinAlgError:
-            pass
-        deg -= 1
-    w_sum = float(np.sum(w))
-    row = np.zeros(n, dtype=np.float64)
-    row[idx] = w / w_sum if w_sum > 0.0 else (1.0 / len(idx))
-    return idx, row
-
-
-def loess_1d(
-    x: np.ndarray,
-    y: np.ndarray,
-    x_eval: np.ndarray,
-    *,
-    span: float = 0.75,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Cleveland degree=2 local polynomial regression (LOESS) with effective df & pointwise SE."""
-    n = len(x)
-    if n < 3:
-        if n == 2 and float(np.ptp(x)) > 0.0:
-            slope, intercept = np.polyfit(x, y, 1)
-            y_hat = intercept + slope * x_eval
-        else:
-            y_hat = np.full(len(x_eval), float(np.mean(y)), dtype=np.float64)
-        return y_hat, np.zeros_like(y_hat), 1.0
-
-    q = max(3, min(n, int(math.floor(span * n))))
-    y_hat = np.empty(len(x_eval), dtype=np.float64)
-    se_hat = np.empty(len(x_eval), dtype=np.float64)
-
-    if n <= 800:
-        L = np.vstack([_loess_eval_weights(x, float(xi), q)[1] for xi in x])
-        r = y - (L @ y)
-        I_L = np.eye(n, dtype=np.float64) - L
-        M = I_L.T @ I_L
-        delta1 = max(1.0, float(np.trace(M)))
-        delta2 = max(1.0, float(np.sum(M * M)))
-        df_eff = max(1.0, (delta1 * delta1) / delta2)
-        s = math.sqrt(max(0.0, float(np.sum(r * r)) / delta1))
-        for idx, x0 in enumerate(x_eval.tolist()):
-            _, l0 = _loess_eval_weights(x, float(x0), q)
-            y_hat[idx] = float(l0 @ y)
-            se_hat[idx] = s * math.sqrt(max(0.0, float(np.sum(l0 * l0))))
-        return y_hat, se_hat, df_eff
-
-    df_eff = float(max(1, n - 4))
-    for idx, x0 in enumerate(x_eval.tolist()):
-        dist = np.abs(x - float(x0))
-        order = np.argpartition(dist, q - 1)[:q]
-        d_max = float(np.max(dist[order]))
-        if d_max <= 0.0:
-            y_hat[idx] = float(np.mean(y[order]))
-            se_hat[idx] = float(np.std(y[order], ddof=1) / math.sqrt(q)) if q > 1 else 0.0
-            continue
-        u = dist[order] / (d_max * 1.0001)
-        w = (1.0 - u**3) ** 3
-        x_sub = x[order]
-        xw = (x_sub - float(x0)) / d_max
-        yw = y[order]
-        n_uniq = int(np.unique(x_sub).size)
-        deg = 2 if (n_uniq >= 3 and q >= 4) else (1 if n_uniq >= 2 else 0)
-        if deg == 0:
-            y_hat[idx] = float(np.average(yw, weights=w))
-            se_hat[idx] = 0.0
-            continue
-        cols = [np.ones(q, dtype=np.float64), xw] + ([xw * xw] if deg == 2 else [])
-        X = np.column_stack(cols)
-        xtwx = (X.T * w) @ X
-        xtw2x = (X.T * (w * w)) @ X
-        xtwy = (X.T * w) @ yw
-        try:
-            reg = xtwx + 1e-12 * np.eye(deg + 1)
-            beta = np.linalg.solve(reg, xtwy)
-            resid = yw - (X @ beta)
-            eff_df = max(1.0, float(np.sum(w)) - (deg + 1))
-            s2 = float(np.sum(w * resid * resid)) / eff_df
-            inv_xtwx = np.linalg.inv(reg)
-            cov = inv_xtwx @ xtw2x @ inv_xtwx
-            y_hat[idx] = float(beta[0])
-            se_hat[idx] = math.sqrt(max(0.0, s2 * float(cov[0, 0])))
-        except np.linalg.LinAlgError:
-            y_hat[idx] = float(np.average(yw, weights=w))
-            se_hat[idx] = 0.0
-    return y_hat, se_hat, df_eff
-
-
-def fit_smoother_1d(
-    x: np.ndarray,
-    y: np.ndarray,
-    *,
-    method: str = "loess",
-    ci_level: float = 0.95,
-    n_grid: int = 80,
-    span: float = 0.75,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-    """Fit 1D smoother (`loess`, `lm`/`regression`, `quadratic`, `cubic`) with pointwise t-CI."""
-    x_arr = np.asarray(x, dtype=np.float64)
-    y_arr = np.asarray(y, dtype=np.float64)
-    mask = np.isfinite(x_arr) & np.isfinite(y_arr)
-    x_arr, y_arr = x_arr[mask], y_arr[mask]
-    n = len(x_arr)
-    if n < 2:
-        return None
-    x_min, x_max = float(np.min(x_arr)), float(np.max(x_arr))
-    if x_max <= x_min:
-        return None
-    m = method.strip().lower()
-    if m == "none":
-        return None
-
-    x_grid = np.linspace(x_min, x_max, n_grid)
-    n_uniq = int(np.unique(x_arr).size)
-    if m in ("loess", "smooth", "gam"):
-        if n < 4 or n_uniq < 3:
-            m = "lm"
-        else:
-            y_hat, se_hat, df_eff = loess_1d(x_arr, y_arr, x_grid, span=span)
-            t_crit = float(sp_stats.t.ppf(0.5 + 0.5 * ci_level, df=max(1.0, df_eff)))
-            return (x_grid, y_hat, y_hat - t_crit * se_hat, y_hat + t_crit * se_hat)
-
-    deg = 1
-    if m == "quadratic":
-        deg = min(2, n_uniq - 1)
-    elif m == "cubic":
-        deg = min(3, n_uniq - 1)
-    x_mid = 0.5 * (x_min + x_max)
-    x_half = 0.5 * (x_max - x_min)
-    xs = (x_arr - x_mid) / x_half
-    xg = (x_grid - x_mid) / x_half
-    X = np.vander(xs, N=deg + 1, increasing=True)
-    Xg = np.vander(xg, N=deg + 1, increasing=True)
-    beta, *_ = np.linalg.lstsq(X, y_arr, rcond=None)
-    y_hat = Xg @ beta
-    if n <= deg + 1:
-        return (x_grid, y_hat, y_hat.copy(), y_hat.copy())
-    resid = y_arr - (X @ beta)
-    df_resid = max(1, n - (deg + 1))
-    s2 = float(np.sum(resid * resid)) / df_resid
-    try:
-        xtx_inv = np.linalg.pinv(X.T @ X)
-        var_pred = np.maximum(0.0, s2 * np.sum((Xg @ xtx_inv) * Xg, axis=1))
-        se_hat = np.sqrt(var_pred)
-    except np.linalg.LinAlgError:
-        se_hat = np.zeros_like(y_hat)
-    t_crit = float(sp_stats.t.ppf(0.5 + 0.5 * ci_level, df=df_resid))
-    return (x_grid, y_hat, y_hat - t_crit * se_hat, y_hat + t_crit * se_hat)
 
 
 # ── Shared Theme-Free Vega-Lite v6 Plot Builders ─────────────────────────────
@@ -868,9 +531,28 @@ def build_diagnostics_triptych(
     return chart, cell_w * 3 + 70, cell_h + 60
 
 
-def build_label_expr(levels: Sequence[str]) -> str:
-    """Build a safe Vega-Lite axis `labelExpr` mapping integer ticks `0..k-1` to decoded level names."""
-    expr = "''"
-    for i in range(len(levels) - 1, -1, -1):
-        expr = f"(datum.value == {i} ? {json.dumps(str(levels[i]))} : {expr})"
-    return expr
+__all__ = [
+    "ColSpec",
+    "DesignSpec",
+    "ParsedTerm",
+    "TermSpec",
+    "_DISCRETE_PALETTES",
+    "_loess_eval_weights",
+    "beeswarm_offsets",
+    "bin_continuous",
+    "build_design_matrix",
+    "build_diagnostics_triptych",
+    "build_label_expr",
+    "build_univariate_grid",
+    "categorical_summary",
+    "discrete_color_scale",
+    "eval_design_rows",
+    "extract_complete_df",
+    "fft_gaussian_kde",
+    "fit_smoother_1d",
+    "loess_1d",
+    "ordered_levels_for_col",
+    "parse_interaction_terms",
+    "qr_independent_cols",
+    "resolve_discrete_palette",
+]

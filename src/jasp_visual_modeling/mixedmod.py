@@ -9,9 +9,10 @@ from typing import Any
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator
 
 import jasp
+from jasp.time import is_numeric_column
 
 from ._common import (
     beeswarm_offsets,
@@ -19,97 +20,61 @@ from ._common import (
     build_diagnostics_triptych,
     build_label_expr,
     build_univariate_grid,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
     discrete_color_scale,
     eval_design_rows,
     extract_complete_df,
-    extract_qml_types,
-    is_numeric_column,
     ordered_levels_for_col,
     parse_interaction_terms,
     qr_independent_cols,
-    unwrap_jasp_float,
 )
 from ._lmm_engine import RandomBlock, fit_lmm
 
 
-class MixedmodOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    dependent: str = jasp.Var(min_numeric_levels=2)
-    dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
-    variables: list[str] = Field(default_factory=list)
-    variables_types: list[str] = Field(default_factory=list, alias="variables.types")
-    rvariables: str = ""
-    rvariables_types: list[str] = Field(default_factory=list, alias="rvariables.types")
+class MixedmodOptions(jasp.OptionsModel):
+    dependent: jasp.QmlVar = jasp.Var(min_numeric_levels=2)
+    dependent_types: jasp.QmlVars = Field(default_factory=list, alias="dependent.types")
+    variables: jasp.QmlVars = Field(default_factory=list)
+    variables_types: jasp.QmlVars = Field(default_factory=list, alias="variables.types")
+    rvariables: jasp.QmlVar = ""
+    rvariables_types: jasp.QmlVars = Field(default_factory=list, alias="rvariables.types")
     interactions: Any = Field(default_factory=list)
     randeff2: Any = Field(default_factory=list)
 
     # Plots & estimation toggles
-    model: bool = True
-    univariates: bool = True
-    residuals: bool = False
-    fixeff: bool = True
-    randeff: bool = False
+    model: jasp.QmlBool = True
+    univariates: jasp.QmlBool = True
+    residuals: jasp.QmlBool = False
+    fixeff: jasp.QmlBool = True
+    randeff: jasp.QmlBool = False
 
     # Plot controls
-    alpha: float = Field(default=0.4, ge=0.0, le=1.0)
-    jitx: float = Field(default=0.1, ge=0.0, le=0.5)
-    jity: float = Field(default=0.0, ge=0.0, le=0.5)
-    theme: str = "JASP"
-    nsamp: int = Field(default=3, ge=1, le=20)
-    plot_width: int = Field(default=480, ge=100, le=2400, alias="plotWidth")
-    plot_height: int = Field(default=320, ge=100, le=2400, alias="plotHeight")
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_qml(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (
-            ("dependent", "dependent.types"),
-            ("variables", "variables.types"),
-            ("rvariables", "rvariables.types"),
-        ):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
-        return out
-
-    @field_validator("dependent", "rvariables", "theme", mode="before")
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator("variables", "dependent_types", "variables_types", "rvariables_types", mode="before")
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
+    alpha: jasp.QmlFloat = Field(default=0.4, ge=0.0, le=1.0)
+    jitx: jasp.QmlFloat = Field(default=0.1, ge=0.0, le=0.5)
+    jity: jasp.QmlFloat = Field(default=0.0, ge=0.0, le=0.5)
+    theme: jasp.QmlStr = "JASP"
+    nsamp: jasp.QmlInt = Field(default=3, ge=1, le=20)
+    plot_width: jasp.QmlInt = Field(default=480, ge=100, le=2400)
+    plot_height: jasp.QmlInt = Field(default=320, ge=100, le=2400)
 
     @field_validator("alpha", mode="before")
     @classmethod
     def _v_alpha(cls, v: Any) -> float:
-        return max(0.0, min(1.0, coerce_float(v, 0.4)))
+        return max(0.0, min(1.0, jasp.qml.coerce_float(v, 0.4)))
 
     @field_validator("jitx", "jity", mode="before")
     @classmethod
     def _v_jit(cls, v: Any) -> float:
-        return max(0.0, min(0.5, coerce_float(v, 0.0)))
+        return max(0.0, min(0.5, jasp.qml.coerce_float(v, 0.0)))
 
     @field_validator("nsamp", mode="before")
     @classmethod
     def _v_nsamp(cls, v: Any) -> int:
-        return max(1, min(20, coerce_int(v, 3)))
+        return max(1, min(20, jasp.qml.coerce_int(v, 3)))
 
     @field_validator("plot_width", "plot_height", mode="before")
     @classmethod
     def _v_dim(cls, v: Any) -> int:
-        return max(100, coerce_int(v, 480))
+        return max(100, jasp.qml.coerce_int(v, 480))
 
 
 @jasp.step(cache="auto")

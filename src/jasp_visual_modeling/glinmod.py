@@ -9,24 +9,18 @@ from typing import Any, Literal
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator
 
 import jasp
+from jasp.time import is_numeric_column
 
 from ._common import (
     bin_continuous,
     build_design_matrix,
     build_univariate_grid,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
     extract_complete_df,
-    extract_qml_types,
-    is_numeric_column,
     ordered_levels_for_col,
     parse_interaction_terms,
-    unwrap_jasp_float,
 )
 from ._glm_engine import (
     GlmFamily,
@@ -37,73 +31,53 @@ from ._glm_engine import (
 from .flexplot import render_flexplot_chart
 
 
-class GlinmodOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    dependent: str = ""
-    dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
-    variables: list[str] = Field(default_factory=list)
-    variables_types: list[str] = Field(default_factory=list, alias="variables.types")
+class GlinmodOptions(jasp.OptionsModel):
+    dependent: jasp.QmlVar = ""
+    dependent_types: jasp.QmlVars = Field(default_factory=list, alias="dependent.types")
+    variables: jasp.QmlVars = Field(default_factory=list)
+    variables_types: jasp.QmlVars = Field(default_factory=list, alias="variables.types")
     family: GlmFamily = "Normal"
-    link: str = ""
+    link: jasp.QmlStr = ""
     interactions: Any = Field(default_factory=list)
 
     # Displays
-    model: bool = True
-    univariates: bool = False
-    ests: bool = True
+    model: jasp.QmlBool = True
+    univariates: jasp.QmlBool = False
+    ests: jasp.QmlBool = True
 
     # Plot controls
-    alpha: float = Field(default=0.4, ge=0.0, le=1.0)
-    jitx: float = Field(default=0.0, ge=0.0, le=0.5)
-    jity: float = Field(default=0.0, ge=0.0, le=0.5)
-    theme: str = "JASP"
-    ghost: bool = True
-    plot_width: int = Field(default=480, ge=100, le=2400, alias="plotWidth")
-    plot_height: int = Field(default=320, ge=100, le=2400, alias="plotHeight")
+    alpha: jasp.QmlFloat = Field(default=0.4, ge=0.0, le=1.0)
+    jitx: jasp.QmlFloat = Field(default=0.0, ge=0.0, le=0.5)
+    jity: jasp.QmlFloat = Field(default=0.0, ge=0.0, le=0.5)
+    theme: jasp.QmlStr = "JASP"
+    ghost: jasp.QmlBool = True
+    plot_width: jasp.QmlInt = Field(default=480, ge=100, le=2400)
+    plot_height: jasp.QmlInt = Field(default=320, ge=100, le=2400)
 
-    @model_validator(mode="before")
+    @field_validator("family", mode="before")
     @classmethod
-    def _coerce_qml(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (("dependent", "dependent.types"), ("variables", "variables.types")):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
-        if "family" in out and isinstance(out["family"], str):
+    def _v_family(cls, v: Any) -> Any:
+        if isinstance(v, str):
             try:
-                out["family"] = normalize_glm_family(out["family"])
+                return normalize_glm_family(v)
             except ValueError:
                 pass
-        return out
-
-    @field_validator("dependent", "theme", "link", mode="before")
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator("variables", "dependent_types", "variables_types", mode="before")
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
+        return v
 
     @field_validator("alpha", mode="before")
     @classmethod
     def _v_alpha(cls, v: Any) -> float:
-        return max(0.0, min(1.0, coerce_float(v, 0.4)))
+        return max(0.0, min(1.0, jasp.qml.coerce_float(v, 0.4)))
 
     @field_validator("jitx", "jity", mode="before")
     @classmethod
     def _v_jit(cls, v: Any) -> float:
-        return max(0.0, min(0.5, coerce_float(v, 0.0)))
+        return max(0.0, min(0.5, jasp.qml.coerce_float(v, 0.0)))
 
     @field_validator("plot_width", "plot_height", mode="before")
     @classmethod
     def _v_dim(cls, v: Any) -> int:
-        return max(100, coerce_int(v, 480))
+        return max(100, jasp.qml.coerce_int(v, 480))
 
 
 def _prepare_glm_response(

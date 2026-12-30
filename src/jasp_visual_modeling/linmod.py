@@ -9,108 +9,82 @@ from typing import Any, Literal
 import altair as alt
 import numpy as np
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import Field, field_validator
 from scipy import stats as sp_stats
 
 import jasp
+from jasp.time import is_numeric_column
 
 from ._common import (
     DesignSpec,
     build_design_matrix,
     build_diagnostics_triptych,
     build_univariate_grid,
-    coerce_float,
-    coerce_int,
-    coerce_single_str,
-    coerce_str_list,
     eval_design_rows,
     extract_complete_df,
-    extract_qml_types,
     fit_smoother_1d,
-    is_numeric_column,
     parse_interaction_terms,
     qr_independent_cols,
-    unwrap_jasp_float,
 )
 from .flexplot import render_flexplot_chart
 
 
-class LinmodOptions(BaseModel):
-    model_config = ConfigDict(populate_by_name=True, extra="ignore")
-
-    dependent: str = jasp.Var(min_numeric_levels=2)
-    dependent_types: list[str] = Field(default_factory=list, alias="dependent.types")
-    variables: list[str] = Field(default_factory=list)
-    variables_types: list[str] = Field(default_factory=list, alias="variables.types")
+class LinmodOptions(jasp.OptionsModel):
+    dependent: jasp.QmlVar = jasp.Var(min_numeric_levels=2)
+    dependent_types: jasp.QmlVars = Field(default_factory=list, alias="dependent.types")
+    variables: jasp.QmlVars = Field(default_factory=list)
+    variables_types: jasp.QmlVars = Field(default_factory=list, alias="variables.types")
     interactions: Any = Field(default_factory=list)
     polynoms: Any = Field(default_factory=list)
 
     linetype: Literal["Regression", "Quadratic", "Cubic"] = "Regression"
 
     # Plot toggles
-    model: bool = True
-    univariate: bool = False
-    residuals: bool = False
-    avp: bool = False
+    model: jasp.QmlBool = True
+    univariate: jasp.QmlBool = False
+    residuals: jasp.QmlBool = False
+    avp: jasp.QmlBool = False
 
     # Estimation toggles
-    modinf: bool = True
-    means: bool = True
-    diff: bool = True
-    sl: bool = True
-    ci: bool = True
-    pval: bool = False
+    modinf: jasp.QmlBool = True
+    means: jasp.QmlBool = True
+    diff: jasp.QmlBool = True
+    sl: jasp.QmlBool = True
+    ci: jasp.QmlBool = True
+    pval: jasp.QmlBool = False
 
     # Plot controls
-    alpha: float = Field(default=0.4, ge=0.0, le=1.0)
-    jitx: float = Field(default=0.1, ge=0.0, le=0.5)
-    jity: float = Field(default=0.0, ge=0.0, le=0.5)
-    theme: str = "JASP"
-    bw: bool = False
-    ghost: bool = True
-    plot_width: int = Field(default=480, ge=100, le=2400, alias="plotWidth")
-    plot_height: int = Field(default=320, ge=100, le=2400, alias="plotHeight")
+    alpha: jasp.QmlFloat = Field(default=0.4, ge=0.0, le=1.0)
+    jitx: jasp.QmlFloat = Field(default=0.1, ge=0.0, le=0.5)
+    jity: jasp.QmlFloat = Field(default=0.0, ge=0.0, le=0.5)
+    theme: jasp.QmlStr = "JASP"
+    bw: jasp.QmlBool = False
+    ghost: jasp.QmlBool = True
+    plot_width: jasp.QmlInt = Field(default=480, ge=100, le=2400)
+    plot_height: jasp.QmlInt = Field(default=320, ge=100, le=2400)
 
-    @model_validator(mode="before")
+    @field_validator("linetype", mode="before")
     @classmethod
-    def _coerce_qml(cls, data: Any) -> Any:
-        if not isinstance(data, dict):
-            return data
-        out = unwrap_jasp_float(dict(data))
-        for key, tkey in (("dependent", "dependent.types"), ("variables", "variables.types")):
-            if key in out and tkey not in out and tkey.replace(".", "_") not in out:
-                t = extract_qml_types(out[key])
-                if t:
-                    out[tkey] = t
-        if "linetype" in out and isinstance(out["linetype"], str):
+    def _v_linetype(cls, v: Any) -> Any:
+        if isinstance(v, str):
             norm = {"regression": "Regression", "lm": "Regression", "linear": "Regression", "quadratic": "Quadratic", "cubic": "Cubic"}
-            out["linetype"] = norm.get(out["linetype"].strip().lower(), out["linetype"])
-        return out
-
-    @field_validator("dependent", "theme", mode="before")
-    @classmethod
-    def _v_str(cls, v: Any) -> str:
-        return coerce_single_str(v)
-
-    @field_validator("variables", "dependent_types", "variables_types", mode="before")
-    @classmethod
-    def _v_list(cls, v: Any) -> list[str]:
-        return coerce_str_list(v)
+            return norm.get(v.strip().lower(), v)
+        return v
 
     @field_validator("alpha", mode="before")
     @classmethod
     def _v_alpha(cls, v: Any) -> float:
-        return max(0.0, min(1.0, coerce_float(v, 0.4)))
+        return max(0.0, min(1.0, jasp.qml.coerce_float(v, 0.4)))
 
     @field_validator("jitx", "jity", mode="before")
     @classmethod
     def _v_jit(cls, v: Any) -> float:
-        return max(0.0, min(0.5, coerce_float(v, 0.0)))
+        return max(0.0, min(0.5, jasp.qml.coerce_float(v, 0.0)))
 
     @field_validator("plot_width", "plot_height", mode="before")
     @classmethod
     def _v_dim(cls, v: Any) -> int:
-        return max(100, coerce_int(v, 480))
+        return max(100, jasp.qml.coerce_int(v, 480))
 
 
 def _fit_ols(X: np.ndarray, y: np.ndarray, keep_cols: list[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, int]:

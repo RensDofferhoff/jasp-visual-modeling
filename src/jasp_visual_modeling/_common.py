@@ -15,171 +15,17 @@ from scipy import stats as sp_stats
 
 import jasp
 import jasp_graphs as jg
+from jasp.time import is_numeric_column
 from jasp_stats import bw_nrd0, r_quantile
 
 
-# ── QML Wire Unwrapping & Coercion ───────────────────────────────────────────
-
-
-def unwrap_jasp_float(val: Any) -> Any:
-    """Recursively unwrap JASP wire float sentinels `{"$jaspFloat": "Inf" | "-Inf" | "NaN"}`."""
-    if isinstance(val, dict):
-        if "$jaspFloat" in val and len(val) == 1:
-            tag = str(val["$jaspFloat"]).strip().lower()
-            if tag in ("inf", "+inf", "infinity", "+infinity"):
-                return math.inf
-            if tag in ("-inf", "-infinity"):
-                return -math.inf
-            if tag in ("nan", "na"):
-                return math.nan
-            try:
-                return float(val["$jaspFloat"])
-            except (TypeError, ValueError):
-                return math.nan
-        return {k: unwrap_jasp_float(v) for k, v in val.items()}
-    if isinstance(val, list):
-        return [unwrap_jasp_float(x) for x in val]
-    return val
-
-
-def unwrap_qml(val: Any) -> Any:
-    """Unwrap `{value, types}` / `{value, optionKey}` / `{"$jaspFloat": ...}` envelopes."""
-    v = unwrap_jasp_float(val)
-    if isinstance(v, dict) and "value" in v and ("types" in v or "optionKey" in v):
-        return unwrap_jasp_float(v["value"])
-    return v
-
-
-def unwrap_component_scalar(val: Any) -> Any:
-    """Unwrap QML 1-element list envelopes (e.g. `["x"]` -> `"x"`, `[0.5]` -> `0.5`)."""
-    v = unwrap_qml(val)
-    while isinstance(v, list) and len(v) == 1:
-        v = unwrap_qml(v[0])
-    if isinstance(v, list) and len(v) == 0:
-        return None
-    return v
-
-
-def extract_qml_types(raw: Any) -> list[str]:
-    """Extract `types` list from a QML `{value, types}` envelope."""
-    if isinstance(raw, dict) and "types" in raw:
-        t_raw = raw.get("types")
-        if isinstance(t_raw, list):
-            return [str(unwrap_component_scalar(t) or "") for t in t_raw if t is not None]
-        if isinstance(t_raw, str) and t_raw:
-            return [t_raw]
-    return []
-
-
-def coerce_str_list(val: Any) -> list[str]:
-    v = unwrap_qml(val)
-    if v is None:
-        return []
-    if isinstance(v, str):
-        return [v] if v else []
-    if isinstance(v, (list, tuple)):
-        out: list[str] = []
-        for item in v:
-            u = unwrap_component_scalar(item)
-            if isinstance(u, str) and u:
-                out.append(u)
-            elif u is not None and not isinstance(u, (dict, list)):
-                s = str(u)
-                if s:
-                    out.append(s)
-        return out
-    return []
-
-
-def coerce_single_str(val: Any, default: str = "") -> str:
-    v = unwrap_component_scalar(val)
-    if v is None:
-        return default
-    if isinstance(v, list):
-        first = unwrap_component_scalar(v[0]) if v else None
-        return str(first) if first is not None else default
-    return str(v)
-
-
-def coerce_bool(val: Any, default: bool = False) -> bool:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, (int, float)):
-        return bool(v)
-    if isinstance(v, str):
-        s = v.strip().lower()
-        if s in ("true", "1", "yes"):
-            return True
-        if s in ("false", "0", "no", ""):
-            return False
-    return default
-
-
-def coerce_float(val: Any, default: float = 0.0) -> float:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    if isinstance(v, bool):
-        return float(v)
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        return default
-
-
-def coerce_int(val: Any, default: int = 0) -> int:
-    v = unwrap_component_scalar(val)
-    if v is None or v == "":
-        return default
-    try:
-        f = float(v)
-        if not math.isfinite(f):
-            return default
-        return int(round(f))
-    except (TypeError, ValueError):
-        return default
-
-
-# ── Factor Levels, Types & D11-Safe IDs ──────────────────────────────────────
+# ── Factor Levels & Complete-Case Projection ─────────────────────────────────
 
 
 def ordered_levels_for_col(view: jasp.Dataset | jasp.DatasetView, col: str) -> list[str]:
     """Return canonical JASP factor level order (honoring `pl.Enum` manifest levels)."""
     series = view.select([col]).to_polars().get_column(col)
     return jasp.factor_levels(series, observed_only=False)
-
-
-def is_numeric_column(series: pl.Series, declared_type: str = "") -> bool:
-    """Determine whether a column is treated as continuous/numeric vs categorical."""
-    dt = declared_type.strip().lower()
-    if dt == "scale":
-        return True
-    if dt in ("nominal", "ordinal"):
-        return False
-    return bool(series.dtype.is_float() or series.dtype.is_integer())
-
-
-def safe_slug_id(prefix: str, text: str, idx: int = 0) -> str:
-    """Create a D11-token-free deterministic ASCII node ID."""
-    decoded = jasp.decode(jasp.slug_node_id(text))
-    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", decoded).strip("_")
-    return f"{prefix}_{idx}_{cleaned}" if cleaned else f"{prefix}_{idx}"
-
-
-def format_term_display(
-    components: Sequence[str],
-    display_map: dict[str, str],
-    power: int = 1,
-) -> str:
-    """Format a model term using decoded display names (never raw D11 tokens)."""
-    parts = [display_map.get(c, jg.decode_label(c)) for c in components]
-    base = " × ".join(parts)
-    if power > 1 and len(parts) == 1:
-        return f"{base}^{power}"
-    return base
 
 
 def extract_complete_df(
@@ -275,10 +121,10 @@ def parse_interaction_terms(
     """
     var_set = set(variables)
     var_pos = {v: i for i, v in enumerate(variables)}
-    items = unwrap_qml(raw_interactions)
-    pflags_raw = unwrap_qml(parallel_flags)
+    items = jasp.qml.unwrap_qml(raw_interactions)
+    pflags_raw = jasp.qml.unwrap_qml(parallel_flags)
     pflags: list[bool] = (
-        [coerce_bool(x, False) for x in pflags_raw]
+        [jasp.qml.coerce_bool(x, False) for x in pflags_raw]
         if isinstance(pflags_raw, (list, tuple))
         else []
     )
@@ -292,7 +138,7 @@ def parse_interaction_terms(
             if isinstance(item, dict):
                 comps_raw = item.get("components", item.get("value"))
                 if flag_key in item:
-                    flag_val = coerce_bool(item[flag_key], False)
+                    flag_val = jasp.qml.coerce_bool(item[flag_key], False)
                 elif idx < len(pflags):
                     flag_val = pflags[idx]
             elif isinstance(item, (list, tuple)):
@@ -305,7 +151,7 @@ def parse_interaction_terms(
                 if idx < len(pflags):
                     flag_val = pflags[idx]
 
-            comps = [c for c in coerce_str_list(comps_raw) if c in var_set]
+            comps = [c for c in jasp.qml.coerce_str_list(comps_raw) if c in var_set]
             # Preserve unique components sorted by input order for canonical matching
             uniq_comps = tuple(sorted(dict.fromkeys(comps), key=lambda c: var_pos[c]))
             if not uniq_comps or uniq_comps in seen_keys:
@@ -407,8 +253,13 @@ def build_design_matrix(
 
     def _expand_term(components: tuple[str, ...], power: int) -> None:
         t_idx = len(term_specs)
-        t_label = format_term_display(components, display_map, power=power)
-        t_key = safe_slug_id("t", f"{'_'.join(components)}_p{power}", t_idx)
+        base_lbl = jasp.format_term_display(
+            components,
+            lambda c: display_map.get(c, jg.decode_label(c)),
+            sep=" × ",
+        )
+        t_label = f"{base_lbl}^{power}" if (power > 1 and len(components) == 1) else base_lbl
+        t_key = jasp.safe_slug_id("t", f"{'_'.join(components)}_p{power}", t_idx)
         tspec = TermSpec(key=t_key, label=t_label, components=components, power=power, col_indices=[])
 
         # Build per-component basis columns: list of (label_part, vec, factor_tuple)

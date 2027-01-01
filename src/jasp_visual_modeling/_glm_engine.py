@@ -345,8 +345,11 @@ def fit_glm(
             messages.append("IRLS did not strictly reach convergence tolerance; showing best iterate.")
 
         mu_null = np.full(n, max(float(np.mean(y)), 1e-12), dtype=np.float64)
+        # Match R MASS::glm.nb: null.deviance uses full-model theta_cur, whereas McFadden R^2
+        # compares logLik(fit) against logLik(MASS::glm.nb(y ~ 1)) with its own refitted theta_null.
         null_dev = float(np.sum(_nb_dev_resids(y, mu_null, theta_cur)))
-        ll_null = _nb_loglik(y, mu_null, theta_cur)
+        theta_null, _ = _estimate_nb_theta(y, mu_null)
+        ll_null = _nb_loglik(y, mu_null, theta_null)
         ll_full = _nb_loglik(y, mu, theta_cur)
         k_ll = rank + 1
         aic = -2.0 * ll_full + 2.0 * k_ll

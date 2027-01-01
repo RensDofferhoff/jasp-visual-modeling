@@ -549,6 +549,64 @@ def test_glinmod_normal_logistic_poisson_nb_gamma(tmp_path: Path) -> None:
     assert _has_node(doc_bad_g, "glinmod_err")
 
 
+def test_glinmod_negbin_mcfadden_r2_refits_null_theta(tmp_path: Path) -> None:
+    """Negative Binomial McFadden R^2 must refit theta_null on `y ~ 1` (`MASS::glm.nb(y ~ 1)`)
+    while preserving R `MASS::glm.nb`'s `null.deviance` convention (evaluated at full-model `theta`).
+    """
+    from jasp_visual_modeling._glm_engine import _nb_dev_resids, _nb_loglik, fit_glm
+
+    rng = np.random.default_rng(403)
+    n = 120
+    x = rng.normal(0.0, 1.5, size=n)
+    arm = np.array(["Arm β", "Arm α"])[np.arange(n) % 2]
+    eta = 1.6 + 0.55 * x + np.where(arm == "Arm α", 0.7, 0.0)
+    mu_true = np.exp(eta)
+    th_true = 2.5
+    y = rng.negative_binomial(n=th_true, p=th_true / (th_true + mu_true)).astype(np.float64)
+
+    df = pl.DataFrame({"y": y, "x": x, "arm": arm})
+    ds = _make_ds(tmp_path, df, levels={"arm": ["Arm β", "Arm α"]})
+
+    doc = _assert_clean_doc(
+        jasp_run(
+            run_glinmod,
+            ds,
+            GlinmodOptions(dependent="y", variables=["x", "arm"], family="negativebinomial", model=False),
+        )
+    )
+    row = _table_rows(doc, "glinmod_table_summary")[0]
+    th_full = float(row["theta"])
+    ll_full = -(float(row["aic"]) - 2.0 * 4.0) / 2.0  # rank=3 (Intercept, x, arm) + 1 theta param
+
+    # Independent scipy MLE of intercept-only NB null model (`MASS::glm.nb(y ~ 1)`)
+    mu_null = np.full(n, float(np.mean(y)), dtype=np.float64)
+    opt_null = optimize.minimize_scalar(
+        lambda log_th: -_nb_loglik(y, mu_null, math.exp(float(log_th))),
+        bounds=(math.log(1e-3), math.log(1e5)),
+        method="bounded",
+    )
+    th_null_ref = math.exp(float(opt_null.x))
+    ll_null_ref = _nb_loglik(y, mu_null, th_null_ref)
+    ll_null_fixed_full_th = _nb_loglik(y, mu_null, th_full)
+
+    r2_expected = 1.0 - ll_full / ll_null_ref
+    r2_inflated = 1.0 - ll_full / ll_null_fixed_full_th
+
+    assert th_null_ref < th_full * 0.8, "Expected strong predictors to yield smaller null theta than full theta"
+    assert r2_expected < r2_inflated - 0.01
+    assert math.isclose(float(row["r2_like"]), r2_expected, rel_tol=1e-6, abs_tol=1e-8)
+
+    # `null_deviance` must match R `MASS::glm.nb`'s `fit$null.deviance` (evaluated at full-model theta)
+    null_dev_expected = float(np.sum(_nb_dev_resids(y, mu_null, th_full)))
+    assert math.isclose(float(row["null_deviance"]), null_dev_expected, rel_tol=1e-6, abs_tol=1e-6)
+
+    # Intercept-only NB model: McFadden R^2 == 0 and deviance == null_deviance
+    res_null_only = fit_glm(np.ones((n, 1), dtype=np.float64), y, "negativebinomial")
+    assert math.isclose(res_null_only.r2_like, 0.0, abs_tol=1e-9)
+    assert math.isclose(res_null_only.deviance, res_null_only.null_deviance, rel_tol=1e-9)
+    assert math.isclose(float(res_null_only.theta), th_null_ref, rel_tol=1e-5)
+
+
 # ---------------------------------------------------------------------------
 # Layer 2: CAS step caching warm hits
 # ---------------------------------------------------------------------------

@@ -760,3 +760,181 @@ def test_layer3_d11_encoded_columns_and_qml_envelopes(tmp_path: Path) -> None:
         }
     )
     _assert_clean_doc(jasp_run(run_glinmod, ds, g_opts))
+
+
+# ---------------------------------------------------------------------------
+# Wave 1 Vision Audit P0 Regressions: Categorical AVP & Mixedmod Faceting
+# ---------------------------------------------------------------------------
+
+
+def test_linmod_categorical_avp_matches_classic_and_r_ng(tmp_path: Path) -> None:
+    """Quadratic + interaction model categorical AVP must residualize on additive preceding
+    main effects (`y ~ x1 + cond`), display all partial-residual scatter points with `jasp_select`,
+    capped 95% t-CIs, and horizontal `labelExpr` x-axis ticks (matching Classic & R NG).
+    """
+    rng = np.random.default_rng(201)
+    n = 84
+    group = np.array(["High", "Medium", "Low"])[np.arange(n) % 3]
+    cond = np.array(["Treatment", "Control"])[(np.arange(n) // 3) % 2]
+    x1 = rng.normal(0.0, 2.0, size=n)
+    g_eff = np.where(group == "High", 1.2, np.where(group == "Medium", 0.3, -0.8))
+    c_eff = np.where(cond == "Treatment", 2.0, 0.0)
+    # Strong quadratic curvature + interaction so additive vs full-other residualization differs sharply
+    y_quad = 15.0 + 0.9 * x1 + 0.85 * (x1**2) + c_eff + 0.7 * x1 * (cond == "Control") + g_eff + rng.normal(0.0, 0.8, size=n)
+
+    df = pl.DataFrame({"y_quad": y_quad, "x1": x1, "cond": cond, "group": group})
+    ds = _make_ds(tmp_path, df, levels={"group": ["High", "Medium", "Low"], "cond": ["Treatment", "Control"]})
+
+    opts = LinmodOptions(
+        dependent="y_quad",
+        variables=["x1", "cond", "group"],
+        interactions=[
+            {"components": ["x1"], "polynoms": True},
+            {"components": ["cond"], "polynoms": False},
+            {"components": ["group"], "polynoms": False},
+            {"components": ["x1", "cond"], "polynoms": False},
+        ],
+        linetype="Quadratic",
+        model=False,
+        univariate=False,
+        residuals=False,
+        avp=True,
+    )
+    doc = _assert_clean_doc(jasp_run(run_linmod, ds, opts))
+    avp_node = _find_node(doc, "linmod_avp_plot")
+    spec = avp_node.spec
+
+    # Independent reference: additive preceding predictors `y_quad ~ x1 + cond` + mean(y_quad)
+    X_prev = np.column_stack([np.ones(n), x1, (cond == "Control").astype(np.float64)])
+    beta_prev, *_ = np.linalg.lstsq(X_prev, y_quad, rcond=None)
+    y_avp_ref = (y_quad - X_prev @ beta_prev) + float(np.mean(y_quad))
+
+    # Full-other model (x1 + x1^2 + cond + x1:cond) would give very different spread & group means
+    X_full_other = np.column_stack([np.ones(n), x1, x1**2, (cond == "Control").astype(np.float64), x1 * (cond == "Control")])
+    beta_fo, *_ = np.linalg.lstsq(X_full_other, y_quad, rcond=None)
+    y_avp_wrong = (y_quad - X_full_other @ beta_fo) + float(np.mean(y_quad))
+    assert float(np.ptp(y_avp_ref)) > float(np.ptp(y_avp_wrong)) + 3.0
+
+    # Verify layers: circle scatter + line + rule + point + 2 horizontal tick cap layers
+    layers = spec.get("layer", [])
+    mark_types = [ly.get("mark", {}).get("type") if isinstance(ly.get("mark"), dict) else ly.get("mark") for ly in layers]
+    assert "circle" in mark_types, f"Missing partial-residual scatter circle layer: {mark_types}"
+    assert "rule" in mark_types and "point" in mark_types
+    horiz_ticks = [
+        ly for ly in layers
+        if isinstance(ly.get("mark"), dict) and ly["mark"].get("type") == "tick" and ly["mark"].get("orient") == "horizontal"
+    ]
+    assert len(horiz_ticks) == 2, f"Expected 2 horizontal error-bar cap layers, got {len(horiz_ticks)}"
+
+    # Verify `jasp_select` param is preserved on the composite LayerChart
+    params = spec.get("params", [])
+    assert any(p.get("name") == "jasp_select" for p in params), f"Missing jasp_select param: {params}"
+
+    # Verify horizontal x-axis (`x_pos:Q` with `labelExpr`, NOT vertical nominal `x:N`)
+    circle_ly = next(ly for ly in layers if isinstance(ly.get("mark"), dict) and ly["mark"].get("type") == "circle")
+    x_enc = circle_ly["encoding"]["x"]
+    assert x_enc["type"] == "quantitative"
+    assert "labelExpr" in x_enc.get("axis", {})
+    assert circle_ly["encoding"]["y"]["title"] == "y_quad | x1, cond"
+
+    # Verify scatter points cover full additive-residual range and group means match `y_avp_ref`
+    datasets = spec.get("datasets", {})
+    pts_ds = next(v for v in datasets.values() if len(v) == n)
+    pt_ys = [r["raw_y"] for r in pts_ds]
+    assert math.isclose(min(pt_ys), float(np.min(y_avp_ref)), abs_tol=1e-6)
+    assert math.isclose(max(pt_ys), float(np.max(y_avp_ref)), abs_tol=1e-6)
+
+    sum_ds = next(v for v in datasets.values() if len(v) == 3 and "center" in v[0])
+    assert [r["x_lbl"] for r in sum_ds] == ["High", "Medium", "Low"]
+    for row in sum_ds:
+        lv = row["x_lbl"]
+        exp_mean = float(np.mean(y_avp_ref[group == lv]))
+        assert math.isclose(row["center"], exp_mean, rel_tol=1e-6, abs_tol=1e-6)
+
+
+def test_mixedmod_faceting_and_stratified_cluster_sampling(tmp_path: Path) -> None:
+    """Mixed model plot must facet 2nd predictor into column panels (3 quantile bins if continuous,
+    factor levels if categorical) and 3rd predictor into row panels, with panel-specific predictions
+    and stratified cluster sampling covering nested designs.
+    """
+    from jasp_visual_modeling.mixedmod import _select_stratified_clusters
+
+    rng = np.random.default_rng(302)
+    sites = [f"Site_{c}" for c in ["I", "H", "G", "F", "E", "D", "C", "B", "A"]]
+    arms = ["Placebo", "Standard", "Active"]
+    rows = []
+    site_re = {s: float(rng.normal(0.0, 2.5)) for s in sites}
+    for s in sites:
+        for _ in range(8):
+            arm = str(rng.choice(arms))
+            dose = float(rng.uniform(-3.0, 3.0))
+            a_eff = {"Placebo": 0.0, "Standard": 2.0, "Active": 4.2}[arm]
+            y = 20.0 + a_eff + 2.2 * dose + site_re[s] + float(rng.normal(0.0, 1.0))
+            rows.append({"y_score": y, "arm": arm, "dose": dose, "site": s})
+    df = pl.DataFrame(rows)
+    ds = _make_ds(tmp_path, df, levels={"site": sites, "arm": arms})
+
+    # 1. Categorical X (`arm`) + continuous 2nd predictor (`dose`) -> 3 `hconcat` column panels
+    doc_cat_dose = _assert_clean_doc(
+        jasp_run(
+            run_mixedmod,
+            ds,
+            MixedmodOptions(
+                dependent="y_score",
+                variables=["arm", "dose"],
+                rvariables="site",
+                interactions=[{"components": ["arm"], "randeff2": False}, {"components": ["dose"], "randeff2": False}],
+                model=True,
+                univariates=False,
+                residuals=False,
+                nsamp=5,
+            ),
+        )
+    )
+    spec_cd = _find_node(doc_cat_dose, "mixedmod_model_plot").spec
+    assert "hconcat" in spec_cd, f"Expected faceted hconcat plot, got keys: {list(spec_cd.keys())}"
+    assert len(spec_cd["hconcat"]) == 3
+    titles = [p.get("title", "") for p in spec_cd["hconcat"]]
+    assert all(t.startswith("dose: ") for t in titles), f"Unexpected panel titles: {titles}"
+    assert spec_cd.get("resolve", {}).get("scale", {}).get("color") == "shared"
+    assert spec_cd.get("resolve", {}).get("legend", {}).get("color") == "shared"
+
+    # Population fixed-effect predictions must increase strictly across the 3 dose panels!
+    pop_means_per_panel = []
+    ds_map = spec_cd.get("datasets", {})
+    for panel in spec_cd["hconcat"]:
+        pop_ly = [ly for ly in panel["layer"] if isinstance(ly.get("mark"), dict) and ly["mark"].get("type") == "point"]
+        assert len(pop_ly) == 1
+        dname = pop_ly[0]["data"]["name"]
+        pop_means_per_panel.append(float(np.mean([r["y"] for r in ds_map[dname]])))
+    assert pop_means_per_panel[0] < pop_means_per_panel[1] < pop_means_per_panel[2], (
+        f"Expected population predictions to increase across dose bins: {pop_means_per_panel}"
+    )
+
+    # 2. Continuous X (`dose`) + categorical 2nd predictor (`arm`) -> 3 `hconcat` panels by `arm`
+    doc_num_arm = _assert_clean_doc(
+        jasp_run(
+            run_mixedmod,
+            ds,
+            MixedmodOptions(
+                dependent="y_score",
+                variables=["dose", "arm"],
+                rvariables="site",
+                interactions=[{"components": ["dose"], "randeff2": False}, {"components": ["arm"], "randeff2": False}],
+                model=True,
+                univariates=False,
+                nsamp=4,
+            ),
+        )
+    )
+    spec_na = _find_node(doc_num_arm, "mixedmod_model_plot").spec
+    assert "hconcat" in spec_na and len(spec_na["hconcat"]) == 3
+    assert [p.get("title") for p in spec_na["hconcat"]] == ["arm: Placebo", "arm: Standard", "arm: Active"]
+
+    # 3. Stratified cluster selection covers nested designs where clusters exist only in one panel
+    all_lvls = ["C1", "C2", "C3", "C4", "C5", "C6"]
+    clusters_nested = ["C1", "C2", "C3", "C4", "C5", "C6"]
+    pkeys_nested = [("__all__", "P1"), ("__all__", "P1"), ("__all__", "P1"), ("__all__", "P2"), ("__all__", "P2"), ("__all__", "P2")]
+    sel_nested = _select_stratified_clusters(all_lvls, clusters_nested, pkeys_nested, [("__all__", "P1"), ("__all__", "P2")], nsamp=2)
+    assert any(c in {"C1", "C2", "C3"} for c in sel_nested)
+    assert any(c in {"C4", "C5", "C6"} for c in sel_nested)

@@ -14,12 +14,16 @@ from scipy import stats as sp_stats
 
 import jasp
 from jasp.time import is_numeric_column
+from jasp_graphs.flexplot import render_flexplot
 
 from ._common import (
     DesignSpec,
+    ParsedTerm,
     build_design_matrix,
     build_diagnostics_triptych,
+    build_label_expr,
     build_univariate_grid,
+    categorical_summary,
     eval_design_rows,
     extract_complete_df,
     fit_smoother_1d,
@@ -323,24 +327,32 @@ def fit_linmod_step(
     cat_vars = [v for v in variables if not design.var_is_num[v] and len(design.var_levels[v]) >= 2]
     means_rows, diff_rows = _compute_emm_and_diffs(design, beta_full, vcov_kept, keep_cols, sigma, df_r, cat_vars)
 
-    # Added Variable Plot (AVP): residualize y on all terms NOT involving the last variable
+    # Added Variable Plot (AVP): residualize y on additive main effects of all preceding predictors
+    # (matching Classic `flexplot::added.plot` and R NG `jaspVisualModelingNg::linmod`)
     avp_data: dict[str, Any] | None = None
     if len(variables) >= 2:
         last_var = variables[-1]
-        other_cols = [j for j, cs in enumerate(design.col_specs) if last_var not in cs.components]
-        kept_other = [c for c in keep_cols if c in set(other_cols)]
-        if kept_other:
-            _, _, y_res_other, _, _, _ = _fit_ols(design.X, y, kept_other)
+        prev_vars = variables[:-1]
+        prev_types = var_types_decl[: len(prev_vars)]
+        prev_terms = [ParsedTerm(components=(v,), flag=False) for v in prev_vars]
+        prev_design = build_design_matrix(
+            df, sub, prev_vars, prev_types, prev_terms, include_intercept=True, poly_degree=1
+        )
+        kept_prev = qr_independent_cols(prev_design.X)
+        if kept_prev:
+            _, _, y_res_other, _, _, _ = _fit_ols(prev_design.X, y, kept_prev)
         else:
             y_res_other = y - y_bar
         y_avp = y_res_other + y_bar  # Retain original scale of outcome (per linmod.md)
+        prev_disp = ", ".join(design.display_map[v] for v in prev_vars)
+        avp_y_label = f"{dep_disp} | {prev_disp}"
         last_is_num = design.var_is_num[last_var]
         if last_is_num:
             x_last = df.get_column(last_var).cast(pl.Float64, strict=False).to_numpy()
             avp_data = {
                 "x_is_num": True,
                 "x_label": design.display_map[last_var],
-                "y_label": f"{dep_disp} (adjusted)",
+                "y_label": avp_y_label,
                 "x": x_last.tolist(),
                 "y": y_avp.tolist(),
                 "row_ids": rids,
@@ -350,7 +362,7 @@ def fit_linmod_step(
             avp_data = {
                 "x_is_num": False,
                 "x_label": design.display_map[last_var],
-                "y_label": f"{dep_disp} (adjusted)",
+                "y_label": avp_y_label,
                 "x": x_last_s,
                 "levels": design.var_levels[last_var],
                 "y": y_avp.tolist(),
@@ -455,72 +467,81 @@ def build_linmod_plots_step(
         out["diagnostics"] = {"chart": ch, "width": rw, "height": rh}
 
     if show_avp and avp_data is not None:
-        if avp_data["x_is_num"]:
-            x_arr = np.asarray(avp_data["x"], dtype=np.float64)
-            y_arr = np.asarray(avp_data["y"], dtype=np.float64)
-            df_avp = pl.DataFrame(
-                {"_row_id": avp_data["row_ids"], "x": x_arr.tolist(), "y": y_arr.tolist()}
-            )
-            sel = alt.selection_point(name="jasp_select", fields=["_row_id"], toggle=True)
-            layers: list[alt.Chart] = [
-                alt.Chart(df_avp)
-                .mark_circle(size=42, color="#333333" if not bw else "#222222", clip=True)
-                .encode(
-                    x=alt.X("x:Q", title=avp_data["x_label"], scale=alt.Scale(zero=False)),
-                    y=alt.Y("y:Q", title=avp_data["y_label"], scale=alt.Scale(zero=False)),
-                    opacity=alt.when(sel).then(alt.value(max(0.15, alpha))).otherwise(alt.value(max(0.05, alpha * 0.25))),
-                    tooltip=[
-                        alt.Tooltip("_row_id:Q", title="Row"),
-                        alt.Tooltip("x:Q", format=".3f", title=avp_data["x_label"]),
-                        alt.Tooltip("y:Q", format=".3f", title=avp_data["y_label"]),
-                    ],
+        x_is_num = bool(avp_data["x_is_num"])
+        df_avp = pl.DataFrame(
+            {
+                "y": [float(v) for v in avp_data["y"]],
+                "x": [float(v) for v in avp_data["x"]] if x_is_num else [str(v) for v in avp_data["x"]],
+            }
+        )
+        avp_res = render_flexplot(
+            df_avp,
+            "y",
+            ("x",),
+            (),
+            display_names={"y": avp_data["y_label"], "x": avp_data["x_label"]},
+            numeric_cols={"y": True, "x": x_is_num},
+            level_orders={"x": list(avp_data["levels"])} if not x_is_num else None,
+            row_ids=[int(r) for r in avp_data["row_ids"]],
+            selectable=True,
+            alpha=float(alpha),
+            jitx=float(jitx),
+            jity=float(jity),
+            confidence=True,
+            fit_type=linetype,
+            intervals="Standard errors",
+            bw=bool(bw),
+            ghost=False,
+            width=int(width),
+            height=int(height),
+            smoother_fn=fit_smoother_1d,
+        )
+        if "chart" in avp_res:
+            ch_avp = avp_res["chart"]
+            if not x_is_num and isinstance(ch_avp, alt.LayerChart):
+                # Add horizontal error-bar caps matching Classic `flexplot::added.plot`
+                lvls = list(avp_data["levels"])
+                y_arr = np.asarray(avp_data["y"], dtype=np.float64)
+                y_min, y_max = float(np.min(y_arr)), float(np.max(y_arr))
+                y_span = y_max - y_min if y_max > y_min else 1.0
+                y_scale = alt.Scale(domain=[y_min - 0.08 * y_span, y_max + 0.08 * y_span], zero=False)
+                x_axis = alt.Axis(
+                    values=list(range(len(lvls))),
+                    labelExpr=build_label_expr(lvls),
+                    grid=False,
+                    title=avp_data["x_label"],
                 )
-                .add_params(sel)
-            ]
-            sm = fit_smoother_1d(x_arr, y_arr, method={"Regression": "lm", "Quadratic": "quadratic", "Cubic": "cubic"}[linetype])
-            if sm is not None:
-                xg, yh, _, _ = sm
-                layers.append(
-                    alt.Chart(pl.DataFrame({"x": xg.tolist(), "y": yh.tolist()}))
-                    .mark_line(strokeWidth=2.2, color="#1F5A9C" if not bw else "#111111", clip=True)
-                    .encode(
-                        x=alt.X("x:Q", title=avp_data["x_label"], scale=alt.Scale(zero=False)),
-                        y=alt.Y("y:Q", title=avp_data["y_label"], scale=alt.Scale(zero=False)),
+                x_scale = alt.Scale(domain=[-0.5, len(lvls) - 0.5])
+                cap_rows = []
+                for xi, lv in enumerate(lvls):
+                    ys = np.array([yv for xv, yv in zip(avp_data["x"], avp_data["y"]) if xv == lv], dtype=np.float64)
+                    if len(ys) > 0:
+                        _, lo_v, hi_v = categorical_summary(ys, "Standard errors")
+                        if math.isfinite(lo_v) and math.isfinite(hi_v):
+                            cap_rows.append({"x_pos": float(xi), "lo": lo_v, "hi": hi_v})
+                if cap_rows:
+                    cdf = pl.DataFrame(cap_rows)
+                    cap_col = "#111111" if bw else "#B22222"
+                    cap_lo = (
+                        alt.Chart(cdf)
+                        .mark_tick(orient="horizontal", size=14, thickness=2.0, color=cap_col, clip=True)
+                        .encode(
+                            x=alt.X("x_pos:Q", axis=x_axis, scale=x_scale, title=avp_data["x_label"]),
+                            y=alt.Y("lo:Q", scale=y_scale, title=avp_data["y_label"]),
+                        )
                     )
-                )
-            out["avp"] = {"chart": alt.layer(*layers).properties(width=width, height=height), "width": width, "height": height}
-        else:
-            df_avp = pl.DataFrame({"x": avp_data["x"], "y": avp_data["y"]})
-            lvls = avp_data["levels"]
-            sum_rows = []
-            for lv in lvls:
-                ys = np.array([yv for xv, yv in zip(avp_data["x"], avp_data["y"]) if xv == lv], dtype=np.float64)
-                if len(ys) > 0:
-                    mu = float(np.mean(ys))
-                    sd = float(np.std(ys, ddof=1)) if len(ys) > 1 else 0.0
-                    se = sd / math.sqrt(len(ys)) if len(ys) > 0 else 0.0
-                    sum_rows.append({"x": lv, "mean": mu, "lo": mu - 1.96 * se, "hi": mu + 1.96 * se})
-            sdf = pl.DataFrame(sum_rows)
-            ch_avp = (
-                alt.Chart(sdf)
-                .mark_rule(strokeWidth=2.2, clip=True)
-                .encode(
-                    x=alt.X("x:N", title=avp_data["x_label"], sort=lvls),
-                    y=alt.Y("lo:Q", title=avp_data["y_label"], scale=alt.Scale(zero=False)),
-                    y2="hi:Q",
-                )
-                + alt.Chart(sdf)
-                .mark_point(filled=True, size=90, color="#1F5A9C" if not bw else "#111111", clip=True)
-                .encode(
-                    x=alt.X("x:N", title=avp_data["x_label"], sort=lvls),
-                    y=alt.Y("mean:Q", title=avp_data["y_label"], scale=alt.Scale(zero=False)),
-                    tooltip=[
-                        alt.Tooltip("x:N", title=avp_data["x_label"]),
-                        alt.Tooltip("mean:Q", format=".3f", title="Adjusted Mean"),
-                    ],
-                )
-            ).properties(width=width, height=height)
-            out["avp"] = {"chart": ch_avp, "width": width, "height": height}
+                    cap_hi = (
+                        alt.Chart(cdf)
+                        .mark_tick(orient="horizontal", size=14, thickness=2.0, color=cap_col, clip=True)
+                        .encode(
+                            x=alt.X("x_pos:Q", axis=x_axis, scale=x_scale, title=avp_data["x_label"]),
+                            y=alt.Y("hi:Q", scale=y_scale, title=avp_data["y_label"]),
+                        )
+                    )
+                    ch_avp = (ch_avp + cap_lo + cap_hi).properties(
+                        width=avp_res["width"], height=avp_res["height"]
+                    )
+            out["avp"] = {"chart": ch_avp, "width": avp_res["width"], "height": avp_res["height"]}
     return out
 
 

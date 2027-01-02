@@ -16,6 +16,7 @@ from jasp.time import is_numeric_column
 
 from ._common import (
     beeswarm_offsets,
+    bin_continuous,
     build_design_matrix,
     build_diagnostics_triptych,
     build_label_expr,
@@ -243,6 +244,65 @@ def _eval_factors(factors_list: list[Any], rows: list[dict[str, Any]]) -> np.nda
     return mat
 
 
+def _select_stratified_clusters(
+    all_lvls: list[str],
+    clusters_all: list[str],
+    panel_keys: list[tuple[str, str]],
+    ordered_panel_keys: list[tuple[str, str]],
+    nsamp: int,
+) -> list[str]:
+    """Deterministically select `nsamp` clusters preserving factor order and ensuring panel coverage."""
+    n_samp_eff = max(1, min(int(nsamp), len(all_lvls)))
+    if len(all_lvls) <= n_samp_eff:
+        return list(all_lvls)
+
+    def _even_pick(pool: list[str], k: int) -> list[str]:
+        if len(pool) <= k:
+            return list(pool)
+        if k == 1:
+            return [pool[0]]
+        idxs = np.linspace(0, len(pool) - 1, k).round().astype(int).tolist()
+        return list(dict.fromkeys(pool[i] for i in idxs))
+
+    base_sel = _even_pick(all_lvls, n_samp_eff)
+    if len(ordered_panel_keys) <= 1:
+        return base_sel
+
+    # Gather clusters present in each non-empty panel (in canonical factor order)
+    panel_clusters: list[list[str]] = []
+    for pk in ordered_panel_keys:
+        present = {clusters_all[i] for i, k in enumerate(panel_keys) if k == pk}
+        if present:
+            panel_clusters.append([cl for cl in all_lvls if cl in present])
+
+    if not panel_clusters:
+        return base_sel
+
+    # If evenly spaced selection already covers every non-empty panel, keep it
+    base_set = set(base_sel)
+    if all(any(cl in base_set for cl in pc) for pc in panel_clusters):
+        return base_sel
+
+    # Stratified pass across panels (e.g. clusters nested within a panel factor)
+    per_panel = max(1, n_samp_eff // len(panel_clusters))
+    picked: list[str] = []
+    picked_set: set[str] = set()
+    for pc in panel_clusters:
+        unseen = [cl for cl in pc if cl not in picked_set]
+        cand = unseen if unseen else pc
+        for cl in _even_pick(cand, per_panel):
+            if cl not in picked_set:
+                picked.append(cl)
+                picked_set.add(cl)
+    if len(picked) < n_samp_eff:
+        rem = [cl for cl in all_lvls if cl not in picked_set]
+        for cl in _even_pick(rem, n_samp_eff - len(picked)):
+            if cl not in picked_set:
+                picked.append(cl)
+                picked_set.add(cl)
+    return [cl for cl in all_lvls if cl in picked_set][:n_samp_eff]
+
+
 def _build_mixed_model_plot(
     sub: jasp.DatasetView,
     dependent: str,
@@ -258,6 +318,7 @@ def _build_mixed_model_plot(
     width: int,
     height: int,
 ) -> tuple[alt.TopLevelMixin, int, int]:
+    _ = var_types_decl
     used_cols = list(dict.fromkeys([dependent, rvar] + list(variables)))
     df, rids = extract_complete_df(sub, used_cols)
     y_all = df.get_column(dependent).cast(pl.Float64, strict=False).to_numpy()
@@ -265,14 +326,7 @@ def _build_mixed_model_plot(
     y_label = sub.display_name(dependent)
     r_label = sub.display_name(rvar)
 
-    # Deterministically select `nsamp` representative clusters (evenly spaced across factor order)
     all_lvls = fit["cluster_levels"]
-    if len(all_lvls) <= nsamp:
-        sel_clusters = list(all_lvls)
-    else:
-        idxs = np.linspace(0, len(all_lvls) - 1, nsamp).round().astype(int).tolist()
-        sel_clusters = list(dict.fromkeys(all_lvls[i] for i in idxs))
-
     c_to_i = {lv: i for i, lv in enumerate(all_lvls)}
     beta = np.asarray(fit["beta"], dtype=np.float64)
     keep_cols = fit["keep_cols"]
@@ -282,11 +336,14 @@ def _build_mixed_model_plot(
     var_is_num = fit["var_is_num"]
     var_levels = fit["var_levels"]
     var_means = fit["var_means"]
-    c_scale = discrete_color_scale(sel_clusters, "GGplot Default")
     rng = np.random.default_rng(42)
 
-    # If no fixed predictor, show cluster-level caterpillar / beeswarm of observations vs cluster BLUPs
+    # Case A: If no fixed predictor, show cluster-level caterpillar / beeswarm of observations vs cluster BLUPs
     if not variables:
+        sel_clusters = _select_stratified_clusters(
+            all_lvls, clusters_all, [("__all__", "__all__")] * len(clusters_all), [("__all__", "__all__")], nsamp
+        )
+        c_scale = discrete_color_scale(sel_clusters, "GGplot Default")
         y_span = float(np.ptp(y_all)) if float(np.ptp(y_all)) > 0 else 1.0
         sel_idx = [i for i, cv in enumerate(clusters_all) if cv in set(sel_clusters)]
         pt_rows = []
@@ -324,14 +381,43 @@ def _build_mixed_model_plot(
         ).resolve_scale(color="shared").resolve_legend(color="shared").properties(width=width, height=height)
         return ch, width, height
 
+    # Classic Flexplot `make_formula_mixed` slot assignment:
+    # v1 -> x-axis, rvar -> color/dashed lines, v2 -> column panels, v3 -> row panels
     x_var = variables[0]
+    col_var = variables[1] if len(variables) >= 2 else ""
+    row_var = variables[2] if len(variables) >= 3 else ""
     x_is_num = var_is_num[x_var]
     x_label = sub.display_name(x_var)
-    sel_set = set(sel_clusters)
-    sel_idx = [i for i, cv in enumerate(clusters_all) if cv in sel_set]
-    y_span = float(np.ptp(y_all)) if float(np.ptp(y_all)) > 0 else 1.0
+    col_title = sub.display_name(col_var) if col_var else ""
+    row_title = sub.display_name(row_var) if row_var else ""
 
-    # Template row for other variables held constant (means for numeric, first level for factor)
+    def _panel_info(var_name: str) -> tuple[list[str], list[str], dict[str, Any]]:
+        if not var_name:
+            return ["__all__"] * df.height, ["__all__"], {"__all__": None}
+        if var_is_num[var_name]:
+            arr = df.get_column(var_name).cast(pl.Float64, strict=False).to_numpy()
+            vals, labels = bin_continuous(arr, n_bins=3)
+            reps: dict[str, Any] = {}
+            for lbl in labels:
+                in_b = arr[[v == lbl for v in vals]]
+                reps[lbl] = float(np.mean(in_b)) if len(in_b) > 0 else float(var_means[var_name])
+            return vals, labels, reps
+        vals = [str(v) for v in df.get_column(var_name).cast(pl.String).to_list()]
+        labels = list(var_levels[var_name])
+        return vals, labels, {lbl: lbl for lbl in labels}
+
+    col_vals, col_levels, col_reps = _panel_info(col_var)
+    row_vals, row_levels, row_reps = _panel_info(row_var)
+    multi_panel = (len(col_levels) > 1) or (len(row_levels) > 1)
+    ordered_pkeys = [(rl, cl) for rl in row_levels for cl in col_levels]
+    row_pkeys = list(zip(row_vals, col_vals))
+
+    sel_clusters = _select_stratified_clusters(all_lvls, clusters_all, row_pkeys, ordered_pkeys, nsamp)
+    sel_set = set(sel_clusters)
+    c_scale = discrete_color_scale(sel_clusters, "GGplot Default")
+    c_enc = alt.Color("cluster:N", title=r_label, sort=sel_clusters, scale=c_scale, legend=alt.Legend(title=r_label))
+
+    # Template row for variables held constant (means for numeric, modal/first level for factor)
     base_row: dict[str, Any] = {}
     for v in variables:
         if var_is_num[v]:
@@ -339,122 +425,259 @@ def _build_mixed_model_plot(
         else:
             base_row[v] = var_levels[v][0]
 
+    y_min = float(np.min(y_all))
+    y_max = float(np.max(y_all))
+    y_span = y_max - y_min if y_max > y_min else 1.0
+    y_scale = alt.Scale(domain=[y_min - 0.08 * y_span, y_max + 0.08 * y_span], zero=False)
+
+    cell_w = int(width) if not multi_panel else max(220, min(320, int(width // max(1, len(col_levels)))))
+    cell_h = int(height) if not multi_panel else max(200, min(320, int(height // max(1, len(row_levels)))))
+
+    def _panel_title(cl: str, rl: str) -> str:
+        parts: list[str] = []
+        if col_var:
+            parts.append(f"{col_title}: {cl}")
+        if row_var:
+            parts.append(f"{row_title}: {rl}")
+        return " | ".join(parts)
+
+    def _panel_base(cl: str, rl: str) -> dict[str, Any]:
+        pb = dict(base_row)
+        if col_var:
+            pb[col_var] = col_reps[cl]
+        if row_var:
+            pb[row_var] = row_reps[rl]
+        return pb
+
     if x_is_num:
         x_all = df.get_column(x_var).cast(pl.Float64, strict=False).to_numpy()
         x_min, x_max = float(np.min(x_all)), float(np.max(x_all))
         x_span = x_max - x_min if x_max > x_min else 1.0
-        x_grid = np.linspace(x_min, x_max, 60)
-        grid_rows = [{**base_row, x_var: float(xv)} for xv in x_grid.tolist()]
-        Xg = _eval_factors(x_factors, grid_rows)[:, keep_cols]
-        Zg = _eval_factors(z_factors, grid_rows)
-        y_pop = Xg @ beta
-
-        line_rows: list[dict[str, Any]] = []
-        for cl in sel_clusters:
-            yc = y_pop + Zg @ ranef_b[c_to_i[cl]]
-            for xv, yv in zip(x_grid.tolist(), yc.tolist()):
-                line_rows.append({"x": xv, "y": yv, "cluster": cl})
-
-        pt_rows = []
-        for i in sel_idx:
-            jx = float(rng.uniform(-jitx * 0.08 * x_span, jitx * 0.08 * x_span)) if jitx > 0 else 0.0
-            jy = float(rng.uniform(-jity * 0.08 * y_span, jity * 0.08 * y_span)) if jity > 0 else 0.0
-            pt_rows.append(
-                {
-                    "_row_id": rids[i],
-                    "x": float(x_all[i] + jx),
-                    "y": float(y_all[i] + jy),
-                    "raw_x": float(x_all[i]),
-                    "raw_y": float(y_all[i]),
-                    "cluster": clusters_all[i],
-                }
-            )
-        pop_df = pl.DataFrame({"x": x_grid.tolist(), "y": y_pop.tolist()})
+        x_grid_global = np.linspace(x_min, x_max, 60)
         x_scale = alt.Scale(domain=[x_min - 0.05 * x_span, x_max + 0.05 * x_span], zero=False)
+
+        vrows: list[alt.TopLevelMixin] = []
+        for rl in row_levels:
+            hcells: list[alt.TopLevelMixin] = []
+            for cl in col_levels:
+                idx_p_all = [i for i in range(df.height) if row_vals[i] == rl and col_vals[i] == cl]
+                idx_p_sel = [i for i in idx_p_all if clusters_all[i] in sel_set]
+                active_clusters = (
+                    [c for c in sel_clusters if any(clusters_all[i] == c for i in idx_p_sel)]
+                    if multi_panel
+                    else list(sel_clusters)
+                )
+                if not active_clusters:
+                    active_clusters = list(sel_clusters)
+
+                if len(idx_p_all) >= 2:
+                    xp_lo, xp_hi = float(np.min(x_all[idx_p_all])), float(np.max(x_all[idx_p_all]))
+                    x_grid_p = np.linspace(xp_lo, xp_hi, 60) if xp_hi > xp_lo else x_grid_global
+                else:
+                    x_grid_p = x_grid_global
+
+                pb = _panel_base(cl, rl)
+                grid_rows = [{**pb, x_var: float(xv)} for xv in x_grid_p.tolist()]
+                Xg = _eval_factors(x_factors, grid_rows)[:, keep_cols]
+                Zg = _eval_factors(z_factors, grid_rows)
+                y_pop = Xg @ beta
+
+                line_rows: list[dict[str, Any]] = []
+                for c_nm in active_clusters:
+                    yc = y_pop + Zg @ ranef_b[c_to_i[c_nm]]
+                    for xv, yv in zip(x_grid_p.tolist(), yc.tolist()):
+                        line_rows.append({"x": xv, "y": yv, "cluster": c_nm})
+
+                pt_rows = []
+                for i in idx_p_sel:
+                    jx = float(rng.uniform(-jitx * 0.08 * x_span, jitx * 0.08 * x_span)) if jitx > 0 else 0.0
+                    jy = float(rng.uniform(-jity * 0.08 * y_span, jity * 0.08 * y_span)) if jity > 0 else 0.0
+                    pt_rows.append(
+                        {
+                            "_row_id": rids[i],
+                            "x": float(x_all[i] + jx),
+                            "y": float(y_all[i] + jy),
+                            "raw_x": float(x_all[i]),
+                            "raw_y": float(y_all[i]),
+                            "cluster": clusters_all[i],
+                        }
+                    )
+
+                layers_p: list[alt.Chart] = []
+                if pt_rows:
+                    layers_p.append(
+                        alt.Chart(pl.DataFrame(pt_rows))
+                        .mark_circle(size=40 if not multi_panel else 34, opacity=max(0.15, alpha), clip=True)
+                        .encode(
+                            x=alt.X("x:Q", title=x_label, scale=x_scale),
+                            y=alt.Y("y:Q", title=y_label, scale=y_scale),
+                            color=c_enc,
+                            tooltip=[
+                                alt.Tooltip("_row_id:Q", title="Row"),
+                                alt.Tooltip("cluster:N", title=r_label),
+                                alt.Tooltip("raw_x:Q", format=".3f", title=x_label),
+                                alt.Tooltip("raw_y:Q", format=".3f", title=y_label),
+                            ],
+                        )
+                    )
+                if line_rows:
+                    layers_p.append(
+                        alt.Chart(pl.DataFrame(line_rows))
+                        .mark_line(strokeDash=[5, 3], strokeWidth=1.8, opacity=0.9, clip=True)
+                        .encode(
+                            x=alt.X("x:Q", title=x_label, scale=x_scale),
+                            y=alt.Y("y:Q", title=y_label, scale=y_scale),
+                            color=c_enc,
+                        )
+                    )
+                pop_df = pl.DataFrame({"x": x_grid_p.tolist(), "y": y_pop.tolist()})
+                layers_p.append(
+                    alt.Chart(pop_df)
+                    .mark_line(strokeWidth=2.8, color="#111111", clip=True)
+                    .encode(
+                        x=alt.X("x:Q", title=x_label, scale=x_scale),
+                        y=alt.Y("y:Q", title=y_label, scale=y_scale),
+                    )
+                )
+                pch = alt.layer(*layers_p).properties(width=cell_w, height=cell_h)
+                pt_title = _panel_title(cl, rl)
+                if pt_title:
+                    pch = pch.properties(title=pt_title)
+                hcells.append(pch)
+            vrows.append(alt.hconcat(*hcells, spacing=12) if len(hcells) > 1 else hcells[0])
+
         ch = (
-            alt.Chart(pl.DataFrame(pt_rows))
-            .mark_circle(size=40, opacity=max(0.15, alpha), clip=True)
-            .encode(
-                x=alt.X("x:Q", title=x_label, scale=x_scale),
-                y=alt.Y("y:Q", title=y_label, scale=alt.Scale(zero=False)),
-                color=alt.Color("cluster:N", title=r_label, sort=sel_clusters, scale=c_scale, legend=alt.Legend(title=r_label)),
-                tooltip=[
-                    alt.Tooltip("_row_id:Q", title="Row"),
-                    alt.Tooltip("cluster:N", title=r_label),
-                    alt.Tooltip("raw_x:Q", format=".3f", title=x_label),
-                    alt.Tooltip("raw_y:Q", format=".3f", title=y_label),
-                ],
-            )
-            + alt.Chart(pl.DataFrame(line_rows))
-            .mark_line(strokeDash=[5, 3], strokeWidth=1.8, opacity=0.9, clip=True)
-            .encode(
-                x=alt.X("x:Q", title=x_label, scale=x_scale),
-                y=alt.Y("y:Q", title=y_label, scale=alt.Scale(zero=False)),
-                color=alt.Color("cluster:N", title=r_label, sort=sel_clusters, scale=c_scale, legend=alt.Legend(title=r_label)),
-            )
-            + alt.Chart(pop_df)
-            .mark_line(strokeWidth=2.8, color="#111111", clip=True)
-            .encode(
-                x=alt.X("x:Q", title=x_label, scale=x_scale),
-                y=alt.Y("y:Q", title=y_label, scale=alt.Scale(zero=False)),
-            )
-        ).resolve_scale(color="shared").resolve_legend(color="shared").properties(width=width, height=height)
-        return ch, width, height
+            (alt.vconcat(*vrows, spacing=12) if len(vrows) > 1 else vrows[0])
+            .resolve_scale(color="shared")
+            .resolve_legend(color="shared")
+        )
+        out_w = width if not multi_panel else cell_w * len(col_levels) + 80
+        out_h = height if not multi_panel else cell_h * len(row_levels) + 60
+        return ch, out_w, out_h
 
     # Categorical primary predictor
     x_lvls = var_levels[x_var]
     x_vals = [str(v) for v in df.get_column(x_var).cast(pl.String).to_list()]
-    grid_rows = [{**base_row, x_var: xl} for xl in x_lvls]
-    Xg = _eval_factors(x_factors, grid_rows)[:, keep_cols]
-    Zg = _eval_factors(z_factors, grid_rows)
-    y_pop = Xg @ beta
-
-    line_rows = []
-    for cl in sel_clusters:
-        yc = y_pop + Zg @ ranef_b[c_to_i[cl]]
-        for xi, yv in enumerate(yc.tolist()):
-            line_rows.append({"x_pos": float(xi), "x_idx": xi, "y": yv, "cluster": cl})
-
-    pt_rows = []
-    for xi, xl in enumerate(x_lvls):
-        cell_i = [i for i in sel_idx if x_vals[i] == xl]
-        if not cell_i:
-            continue
-        jx = beeswarm_offsets(y_all[cell_i], min(0.28, jitx), rng)
-        for loc_k, row_k in enumerate(cell_i):
-            jy = float(rng.uniform(-jity * 0.08 * y_span, jity * 0.08 * y_span)) if jity > 0 else 0.0
-            pt_rows.append(
-                {"_row_id": rids[row_k], "x_pos": float(xi) + float(jx[loc_k]), "y": float(y_all[row_k] + jy), "cluster": clusters_all[row_k]}
-            )
     x_axis = alt.Axis(values=list(range(len(x_lvls))), labelExpr=build_label_expr(x_lvls), grid=False, title=x_label)
     x_scale = alt.Scale(domain=[-0.5, len(x_lvls) - 0.5])
-    pop_df = pl.DataFrame({"x_pos": [float(i) for i in range(len(x_lvls))], "x_idx": list(range(len(x_lvls))), "y": y_pop.tolist()})
+
+    vrows = []
+    for rl in row_levels:
+        hcells = []
+        for cl in col_levels:
+            idx_p_all = [i for i in range(df.height) if row_vals[i] == rl and col_vals[i] == cl]
+            idx_p_sel = [i for i in idx_p_all if clusters_all[i] in sel_set]
+            active_clusters = (
+                [c for c in sel_clusters if any(clusters_all[i] == c for i in idx_p_sel)]
+                if multi_panel
+                else list(sel_clusters)
+            )
+            if not active_clusters:
+                active_clusters = list(sel_clusters)
+
+            pb = _panel_base(cl, rl)
+            grid_rows = [{**pb, x_var: xl} for xl in x_lvls]
+            Xg = _eval_factors(x_factors, grid_rows)[:, keep_cols]
+            Zg = _eval_factors(z_factors, grid_rows)
+            y_pop = Xg @ beta
+
+            line_rows = []
+            for c_nm in active_clusters:
+                yc = y_pop + Zg @ ranef_b[c_to_i[c_nm]]
+                for xi, yv in enumerate(yc.tolist()):
+                    line_rows.append({"x_pos": float(xi), "x_idx": xi, "y": yv, "cluster": c_nm})
+
+            pt_rows = []
+            for xi, xl in enumerate(x_lvls):
+                cell_i = [i for i in idx_p_sel if x_vals[i] == xl]
+                if not cell_i:
+                    continue
+                jx = beeswarm_offsets(y_all[cell_i], min(0.28, jitx), rng)
+                for loc_k, row_k in enumerate(cell_i):
+                    jy = float(rng.uniform(-jity * 0.08 * y_span, jity * 0.08 * y_span)) if jity > 0 else 0.0
+                    pt_rows.append(
+                        {
+                            "_row_id": rids[row_k],
+                            "x_pos": float(xi) + float(jx[loc_k]),
+                            "x_lbl": xl,
+                            "y": float(y_all[row_k] + jy),
+                            "raw_y": float(y_all[row_k]),
+                            "cluster": clusters_all[row_k],
+                        }
+                    )
+
+            pop_df = pl.DataFrame(
+                {
+                    "x_pos": [float(i) for i in range(len(x_lvls))],
+                    "x_idx": list(range(len(x_lvls))),
+                    "x_lbl": list(x_lvls),
+                    "y": y_pop.tolist(),
+                }
+            )
+            layers_p = []
+            if pt_rows:
+                layers_p.append(
+                    alt.Chart(pl.DataFrame(pt_rows))
+                    .mark_circle(size=40 if not multi_panel else 34, opacity=max(0.15, alpha), clip=True)
+                    .encode(
+                        x=alt.X("x_pos:Q", axis=x_axis, scale=x_scale, title=x_label),
+                        y=alt.Y("y:Q", title=y_label, scale=y_scale),
+                        color=c_enc,
+                        tooltip=[
+                            alt.Tooltip("_row_id:Q", title="Row"),
+                            alt.Tooltip("cluster:N", title=r_label),
+                            alt.Tooltip("x_lbl:N", title=x_label),
+                            alt.Tooltip("raw_y:Q", format=".3f", title=y_label),
+                        ],
+                    )
+                )
+            if line_rows:
+                layers_p.append(
+                    alt.Chart(pl.DataFrame(line_rows))
+                    .mark_line(strokeDash=[5, 3], strokeWidth=1.8, opacity=0.9, clip=True)
+                    .encode(
+                        x=alt.X("x_pos:Q", axis=x_axis, scale=x_scale, title=x_label),
+                        y=alt.Y("y:Q", title=y_label, scale=y_scale),
+                        color=c_enc,
+                        order=alt.Order("x_idx:Q"),
+                    )
+                )
+            layers_p.append(
+                alt.Chart(pop_df)
+                .mark_line(strokeWidth=2.8, color="#111111", clip=True)
+                .encode(
+                    x=alt.X("x_pos:Q", axis=x_axis, scale=x_scale, title=x_label),
+                    y=alt.Y("y:Q", title=y_label, scale=y_scale),
+                    order=alt.Order("x_idx:Q"),
+                )
+            )
+            layers_p.append(
+                alt.Chart(pop_df)
+                .mark_point(filled=True, size=90, color="#111111", clip=True)
+                .encode(
+                    x=alt.X("x_pos:Q", axis=x_axis, scale=x_scale, title=x_label),
+                    y=alt.Y("y:Q", title=y_label, scale=y_scale),
+                    tooltip=[
+                        alt.Tooltip("x_lbl:N", title=x_label),
+                        alt.Tooltip("y:Q", format=".3f", title="Population Fixed Mean"),
+                    ],
+                )
+            )
+            pch = alt.layer(*layers_p).properties(width=cell_w, height=cell_h)
+            pt_title = _panel_title(cl, rl)
+            if pt_title:
+                pch = pch.properties(title=pt_title)
+            hcells.append(pch)
+        vrows.append(alt.hconcat(*hcells, spacing=12) if len(hcells) > 1 else hcells[0])
+
     ch = (
-        alt.Chart(pl.DataFrame(pt_rows))
-        .mark_circle(size=40, opacity=max(0.15, alpha), clip=True)
-        .encode(
-            x=alt.X("x_pos:Q", axis=x_axis, scale=x_scale, title=x_label),
-            y=alt.Y("y:Q", title=y_label, scale=alt.Scale(zero=False)),
-            color=alt.Color("cluster:N", title=r_label, sort=sel_clusters, scale=c_scale, legend=alt.Legend(title=r_label)),
-            tooltip=[alt.Tooltip("_row_id:Q", title="Row"), alt.Tooltip("cluster:N", title=r_label), alt.Tooltip("y:Q", format=".3f", title=y_label)],
-        )
-        + alt.Chart(pl.DataFrame(line_rows))
-        .mark_line(strokeDash=[5, 3], strokeWidth=1.8, opacity=0.9, clip=True)
-        .encode(
-            x=alt.X("x_pos:Q", axis=x_axis, scale=x_scale, title=x_label),
-            y=alt.Y("y:Q", title=y_label, scale=alt.Scale(zero=False)),
-            color=alt.Color("cluster:N", title=r_label, sort=sel_clusters, scale=c_scale, legend=alt.Legend(title=r_label)),
-            order=alt.Order("x_idx:Q"),
-        )
-        + alt.Chart(pop_df)
-        .mark_line(strokeWidth=2.8, color="#111111", clip=True)
-        .encode(
-            x=alt.X("x_pos:Q", axis=x_axis, scale=x_scale, title=x_label),
-            y=alt.Y("y:Q", title=y_label, scale=alt.Scale(zero=False)),
-            order=alt.Order("x_idx:Q"),
-        )
-    ).resolve_scale(color="shared").resolve_legend(color="shared").properties(width=width, height=height)
-    return ch, width, height
+        (alt.vconcat(*vrows, spacing=12) if len(vrows) > 1 else vrows[0])
+        .resolve_scale(color="shared")
+        .resolve_legend(color="shared")
+    )
+    out_w = width if not multi_panel else cell_w * len(col_levels) + 80
+    out_h = height if not multi_panel else cell_h * len(row_levels) + 60
+    return ch, out_w, out_h
 
 
 @jasp.analysis("mixedmod")
